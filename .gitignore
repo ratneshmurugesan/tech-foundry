@@ -78,3 +78,6 @@ apps/taskflow/deploy/*.sql
 
 # Throwaway local test harnesses (e.g. the 16a Razorpay live round-trip page) — never committed
 apps/taskflow/scratch/
+
+# AI-tooling session artifacts (Copilot memory dumps) — never committed
+.github/copilot-memories.jsonl
