@@ -10,10 +10,10 @@
 
 ## NOW
 *(derived on every run — never hand-edited)*
-- last: day-22 (2026-11-19 — cellar-rls) → notes/day-22-cellar-rls-2026-11-19-1346.md
+- last: day-23 (2026-11-25 — k3s-helm-gitops) → notes/day-23-k3s-helm-gitops-2026-11-25-1547.md
 - git: dev
-- open debts: none
-- next: K3s/Helm/GitOps (Make it Right) … → build ledger §5 (product/taskflow/taskflow-build.md)
+- open debts: 23a → debt.md (triggers, not dates)
+- next: → build ledger 'What's built vs. what's next' (product/taskflow/taskflow-build.md) — its first ⏳ row is the day
 
 ## Docs map (everything in this tree)
 - [README](README.md): what lives where + the EOD procedure
@@ -33,6 +33,7 @@
 - [ADR-013 docs-v2-home](adrs/adr-013-docs-v2-home.md): *status: Active*
 
 ## Day notes (newest first)
+- [day-23-k3s-helm-gitops](notes/day-23-k3s-helm-gitops-2026-11-25-1547.md): *2026-11-25*
 - [day-22-cellar-rls](notes/day-22-cellar-rls-2026-11-19-1346.md): *2026-11-19*
 - [day-21-parity-closeout](notes/day-21-parity-closeout-2026-11-14-1316.md): *2026-11-14*
 - [day-20-parity-hardening](notes/day-20-parity-hardening-2026-11-12-1836.md): *2026-11-12*

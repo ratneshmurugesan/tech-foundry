@@ -141,7 +141,7 @@ flowchart LR
 
 ---
 
-## 5. What's built vs. what's next (honest state, 2026-11-19)
+## 5. What's built vs. what's next (honest state, 2026-11-26)
 
 | Capability | State |
 |---|---|
@@ -166,7 +166,8 @@ flowchart LR
 | **Parity hardening** (the 409 string pinned + the `/health` lighthouse, both kitchens) | ✅ shipped day-20 (2 features; surfaced 3 latent debts — all resolved day-21) |
 | **Parity closeout** (members-POST parity + compose `/health`; 20a/20b closed, 20c dropped) | ✅ shipped day-21 (the 3 day-20 debts resolved — **20a** the real members-POST crack fixed in both kitchens, **20b** compose now probes `/health`, **20c** dropped as a false alarm) |
 | **Cellar RLS** (per-request identity stamp + non-owner `taskflow_app` role + five row-level policies; the cellar enforces "see only your own") | ✅ **shipped day-22** (ADR-017 — the door stamps the badge, the session carries it via `set_config`, RLS binds the non-owner role; `__doorless__` sentinel for dev/webhook/bootstrap; `ON_ERROR_STOP on` so a half-locked cellar never boots) |
-| K3s/Helm/GitOps (Make it Right) | ⏳ ahead |
+| **K3s/Helm** (Make it Right — the k3d loop) | ✅ **shipped day-23** (no new ADR — the chart/Makefile choices are documented in `k8s/README.md`: one `make k3d-up` brings up the cluster, `helm upgrade --install` renders the umbrella chart, all 4 workloads `Running`; the cellar PVC + `ON_ERROR_STOP` init survive the move) |
+| **GitOps hand-off** (ArgoCD watching the repo) | ⏳ built, unverified — the `Application` + repo credential are in the chart, but the live ArgoCD sync loop has not been proven end-to-end |
 
 ---
 
