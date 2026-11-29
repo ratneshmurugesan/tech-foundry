@@ -1,0 +1,21 @@
+# k3d overrides — the local building on the Mac.
+# Everything here is a DELIBERATE deviation from values.yaml; anything
+# not listed falls through to the defaults.
+
+ingress:
+  host: taskflow.local   # k3d will port-map this to localhost
+
+# k3d runs on the Mac's Docker — images are built locally and loaded,
+# so no pull policy games:
+images:
+  py:
+    pullPolicy: Never
+  ts:
+    pullPolicy: Never
+  web: 
+    pullPolicy: Never
+
+cellar:
+  storage:
+    size: 1Gi
+    storageClass: ""     # "use the default" — k3s ships local-path (Delete reclaim: PVC/cluster gone = data gone)

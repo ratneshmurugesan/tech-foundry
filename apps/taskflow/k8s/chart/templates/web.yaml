@@ -1,0 +1,94 @@
+# The dining room: the web (Next.js) + the one door to the outside world (Ingress).
+# Note: the web container carries NO runtime env — BACKEND_URL and NEXT_PUBLIC_*
+# are baked into the image at `docker build` time (the Makefile passes them as
+# --build-arg). See web/Dockerfile's ARG block.
+
+# --- the web ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taskflow-web
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+    app: taskflow-web
+spec:
+  replicas: {{ .Values.replicas.web }}
+  selector:
+    matchLabels:
+      app: taskflow-web
+  template:
+    metadata:
+      labels:
+        {{- include "taskflow.labels" . | nindent 8 }}
+        app: taskflow-web
+    spec:
+      # Mirrors compose's `depends_on: taskflow-ts (healthy)`: the web is a pure
+      # proxy to the TS kitchen, so it waits for that kitchen to answer /health.
+      initContainers:
+        - name: wait-for-ts
+          image: "{{ .Values.images.web.repository }}:{{ .Values.images.web.tag }}"
+          {{- with .Values.images.web.pullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - until wget -q --spider -T 5 http://taskflow-ts:{{ .Values.images.ts.port }}/health; do sleep 2; done
+      containers:
+        - name: web
+          image: "{{ .Values.images.web.repository }}:{{ .Values.images.web.tag }}"
+          {{- with .Values.images.web.pullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
+          ports:
+            - containerPort: {{ .Values.images.web.port }}
+          # Probe /workspaces, NOT / — the root page is a client-side redirect
+          # that Next serializes as HTTP 404 + NEXT_REDIRECT in the prerender;
+          # wget would read the 404 as failure and the pod would never go ready.
+          # /workspaces is prerendered and answers 200 (same idiom as compose).
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "wget -q --spider -T 5 http://127.0.0.1:3000/workspaces || exit 1"]
+            initialDelaySeconds: 15
+            periodSeconds: 5
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "wget -q --spider -T 5 http://127.0.0.1:3000/workspaces || exit 1"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: taskflow-web
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: taskflow-web
+  ports:
+    - name: http
+      port: {{ .Values.images.web.port }}
+      targetPort: {{ .Values.images.web.port }}
+---
+# --- the door to the outside world ---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskflow-web
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+spec:
+  # K3s ships Traefik as its ingress controller — no extra install on either target.
+  ingressClassName: traefik
+  rules:
+    - host: {{ .Values.ingress.host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: taskflow-web
+                port:
+                  number: {{ .Values.images.web.port }}

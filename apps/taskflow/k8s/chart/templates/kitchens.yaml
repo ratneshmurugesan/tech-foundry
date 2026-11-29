@@ -1,0 +1,167 @@
+# The two kitchens. Each: a Deployment + its Service. Each pod carries an
+# initContainer that waits for the cellar (schema + RLS armed) before the
+# kitchen boots — the K8s replacement for compose's depends_on.
+
+# --- the wait-for-cellar initContainer, shared by both kitchens ---
+# Proves: the role exists, the tables exist, and the cellar answers over TCP.
+# (The *RLS-armed* guarantee comes from the init Job's ON_ERROR_STOP; this
+#  loop just breaks the start-order race between the Job and the pods.)
+{{- define "taskflow.waitForCellar" }}
+- name: wait-for-cellar
+  image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
+  command:
+    - sh
+    - -c
+    - until psql -U {{ .Values.cellar.user }} -h taskflow-cellar -d {{ .Values.cellar.database }} -c 'SELECT 1 FROM workspaces' >/dev/null 2>&1; do sleep 2; done
+  env:
+    - name: PGPASSWORD
+      valueFrom:
+        secretKeyRef: { name: taskflow, key: CELLAR_ADMIN_PASSWORD }
+{{- end }}
+
+# --- the PY kitchen (8001) ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taskflow-py
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+    app: taskflow-py
+spec:
+  replicas: {{ .Values.replicas.py }}
+  selector:
+    matchLabels:
+      app: taskflow-py
+  template:
+    metadata:
+      labels:
+        {{- include "taskflow.labels" . | nindent 8 }}
+        app: taskflow-py
+    spec:
+      initContainers:
+        {{- include "taskflow.waitForCellar" . | nindent 8 }}
+      containers:
+        - name: py
+          image: "{{ .Values.images.py.repository }}:{{ .Values.images.py.tag }}"
+          {{- with .Values.images.py.pullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
+          ports:
+            - containerPort: {{ .Values.images.py.port }}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: DATABASE_URL_PY }
+            - name: AUTH0_DOMAIN
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: AUTH0_DOMAIN }
+            - name: AUTH0_AUDIENCE
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: AUTH0_AUDIENCE }
+            - name: RAZORPAY_KEY_ID
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: RAZORPAY_KEY_ID }
+            - name: RAZORPAY_SECRET
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: RAZORPAY_SECRET }
+            - name: RAZORPAY_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: RAZORPAY_WEBHOOK_SECRET }
+          livenessProbe:
+            # The /health lighthouse (ADR-006): public path, no DB dependency.
+            exec:
+              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5)"]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          readinessProbe:
+            exec:
+              command: ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=5)"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: taskflow-py
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: taskflow-py
+  ports:
+    - name: http
+      port: {{ .Values.images.py.port }}
+      targetPort: {{ .Values.images.py.port }}
+---
+# --- the TS kitchen (8000) ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taskflow-ts
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+    app: taskflow-ts
+spec:
+  replicas: {{ .Values.replicas.ts }}
+  selector:
+    matchLabels:
+      app: taskflow-ts
+  template:
+    metadata:
+      labels:
+        {{- include "taskflow.labels" . | nindent 8 }}
+        app: taskflow-ts
+    spec:
+      initContainers:
+        {{- include "taskflow.waitForCellar" . | nindent 8 }}
+      containers:
+        - name: ts
+          image: "{{ .Values.images.ts.repository }}:{{ .Values.images.ts.tag }}"
+          {{- with .Values.images.ts.pullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
+          ports:
+            - containerPort: {{ .Values.images.ts.port }}
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: DATABASE_URL_TS }
+            - name: AUTH0_DOMAIN
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: AUTH0_DOMAIN }
+            - name: AUTH0_AUDIENCE
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: AUTH0_AUDIENCE }
+            - name: RAZORPAY_KEY_ID
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: RAZORPAY_KEY_ID }
+            - name: RAZORPAY_SECRET
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: RAZORPAY_SECRET }
+            - name: RAZORPAY_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: RAZORPAY_WEBHOOK_SECRET }
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "wget -q --spider -T 5 http://127.0.0.1:8000/health || exit 1"]
+            initialDelaySeconds: 10
+            periodSeconds: 5
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "wget -q --spider -T 5 http://127.0.0.1:8000/health || exit 1"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: taskflow-ts
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: taskflow-ts
+  ports:
+    - name: http
+      port: {{ .Values.images.ts.port }}
+      targetPort: {{ .Values.images.ts.port }}

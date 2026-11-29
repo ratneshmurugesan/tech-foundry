@@ -1,0 +1,142 @@
+# The cellar.sql ConfigMap. ONE canonical file (apps/taskflow/cellar.sql),
+# delivered at render time — never copied into the chart:
+#   helm   — `--set-file cellarSql=apps/taskflow/cellar.sql` (the Makefile)
+#   ArgoCD — `helm.fileParameters` (k8s/argocd/application.yaml)
+# It renders ONLY if cellarSql is set — a bare `helm template` has no cellar.sql.
+{{- if .Values.cellarSql }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cellar-sql
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+data:
+  cellar.sql: |-
+{{ .Values.cellarSql | indent 4 }}
+{{- end }}
+---
+# The cellar: Postgres. One StatefulSet (stable storage + identity), one Service,
+# one init Job that reproduces compose's boot order: db-push -> cellar.sql.
+
+# --- the door to the cellar (in-cluster name the kitchens use) ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: taskflow-cellar
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+spec:
+  selector:
+    app.kubernetes.io/name: taskflow
+    app: taskflow-cellar
+  ports:
+    - name: pg
+      port: 5432
+      targetPort: 5432
+---
+# --- the cellar itself ---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: taskflow-cellar
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+spec:
+  serviceName: taskflow-cellar
+  replicas: 1
+  selector:
+    matchLabels:
+      app: taskflow-cellar
+  template:
+    metadata:
+      # BOTH labels — the Service selector matches on the pair, so the pod
+      # template must carry the standard labels too (a missing one = zero
+      # endpoints = "Connection refused" on a Running, Ready pod).
+      labels:
+        {{- include "taskflow.labels" . | nindent 8 }}
+        app: taskflow-cellar
+    spec:
+      containers:
+        - name: postgres
+          image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
+          ports:
+            - containerPort: 5432
+          env:
+            # The OWNER role. taskflow_app is NOT created here — cellar.sql creates it.
+            - name: POSTGRES_USER
+              value: "postgres"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: CELLAR_ADMIN_PASSWORD }
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: CELLAR_DB }
+          readinessProbe:
+            # The cellar is "ready" when psql can reach it. Kitchens gate on this.
+            exec:
+              command: ["pg_isready", "-U", "postgres", "-d", "taskflow"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.cellar.storage.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.cellar.storage.size }}
+---
+# --- the init Job: db-push (schema) THEN cellar.sql (RLS), as the OWNER ---
+# Runs after the cellar is Ready (post-install/post-upgrade hook).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: taskflow-cellar-init
+  labels:
+    {{- include "taskflow.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 60
+  template:
+    spec:
+      restartPolicy: Never
+      # 1) db-push: the ts image has drizzle-kit (compose reuses ./ts for this).
+      #    Connects as the OWNER (postgres) — drizzle owns the schema (DDL).
+      initContainers:
+        - name: db-push
+          image: "{{ .Values.images.ts.repository }}:{{ .Values.images.ts.tag }}"
+          {{- with .Values.images.ts.pullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
+          command: ["pnpm", "db:push"]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: CELLAR_OWNER_URL }
+      # 2) cellar.sql: arm RLS as the OWNER. The SQL comes from a ConfigMap the
+      #    Makefile builds from the canonical apps/taskflow/cellar.sql (single source).
+      containers:
+        - name: cellar-setup
+          image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
+          command: ["psql", "-U", "postgres", "-h", "taskflow-cellar", "-d", "taskflow", "-f", "/cellar.sql"]
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef: { name: taskflow, key: CELLAR_ADMIN_PASSWORD }
+          volumeMounts:
+            - name: cellar-sql
+              mountPath: /cellar.sql
+              subPath: cellar.sql
+      volumes:
+        - name: cellar-sql
+          configMap:
+            name: cellar-sql

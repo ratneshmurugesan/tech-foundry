@@ -1,0 +1,10 @@
+# $0 VM overrides — the box can't build images, so it PULLS them from ghcr
+# (the Makefile's vm-deploy pushes them and sets the repositories via --set).
+# The local sibling is values.k3d.yaml (pullPolicy Never + imported images).
+images:
+  py:
+    pullPolicy: IfNotPresent
+  ts:
+    pullPolicy: IfNotPresent
+  web:
+    pullPolicy: IfNotPresent

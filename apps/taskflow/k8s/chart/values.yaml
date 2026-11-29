@@ -1,0 +1,54 @@
+# TaskFlow umbrella chart — the default knobs.
+# k3d and the $0 VM override these via values.k3d.yaml / values.vm.yaml.
+
+# --- the three deployables (images built from the existing kitchen Dockerfiles) ---
+images:
+  py:
+    repository: taskflow-py         # local tag - `docker build -t taskflow-py ./py`
+    tag: latest
+    port: 8001
+  ts:
+    repository: taskflow-ts         # local tag - `docker build -t taskflow-ts ./ts`
+    tag: latest
+    port: 8000
+  web:
+    repository: taskflow-web        # local tag - `docker build -t taskflow-web ./web`
+    tag: latest
+    port: 3000
+
+replicas:
+  py: 1
+  ts: 1
+  web: 1
+
+# --- the cellar (Postgres) ---
+cellar:
+  image: postgres
+  tag: "15"                 # match docker-compose.yml exactly
+  user: taskflow_app        # the NON-owner role RLS binds (ADR-017)
+  password: postgres
+  database: taskflow
+  storage:
+    size: 1Gi
+    # storageClass: standard  # uncomment on the VM if it has a provisioner
+
+# --- the door (Auth0 badge reader, ADR-011) ---
+auth0:
+  domain: dev-qr8x8ecg3nfb603i.uk.auth0.com
+  audience: https://dev-qr8x8ecg3nfb603i.uk.auth0.com/api/v2/
+
+# --- the cashier (Razorpay, ADR-014/015) — leave empty to fail closed to 503 ---
+# The code reads RAZORPAY_SECRET (both kitchens) — NOT RAZORPAY_KEY_SECRET
+# (the 2026-10-29 gotcha: wrong name = checkout 503 "Razorpay is not configured").
+razorpay:
+  keyId: ""
+  secret: ""
+  webhookSecret: ""
+
+# --- the dining room (web) build-time vars ---
+web:
+  backendUrl: http://taskflow-ts:8000   # the TS kitchen's in-cluster Service
+
+# --- the door to the outside world ---
+ingress:
+  host: taskflow.local

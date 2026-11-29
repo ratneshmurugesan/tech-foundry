@@ -1,0 +1,40 @@
+# The GitOps contract: this Application is the single source of truth for what
+# runs in the cluster. Push to `dev` -> ArgoCD detects the new commit -> syncs.
+# No `argocd app sync` by hand, no `kubectl apply` of app manifests — the repo
+# is the only door.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: taskflow
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: taskflow
+spec:
+  project: default
+  source:
+    # https (not the ssh remote): ArgoCD clones with a PAT stored in a k8s
+    # secret (the Makefile's argocd target creates it).
+    repoURL: https://github.com/ratneshmurugesan/tech-foundry.git
+    targetRevision: dev
+    path: apps/taskflow/k8s/chart
+    helm:
+      releaseName: taskflow
+      # The k3d overrides (pullPolicy Never, storageClass "") — relative to the
+      # chart dir. Without this, ArgoCD renders values.yaml defaults and the
+      # :latest tag defaults to pullPolicy Always -> ImagePullBackOff.
+      valueFiles:
+        - values.k3d.yaml
+      # The GitOps equivalent of --set-file: reads the canonical cellar.sql at
+      # render time. Path is relative to the chart dir; must stay in the repo.
+      fileParameters:
+        - name: cellarSql
+          path: ../../cellar.sql
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: taskflow
+  syncPolicy:
+    # The whole point of the GitOps loop: sync is AUTOMATIC on new commits.
+    # selfHeal defaults true — manual kubectl edits get reverted to the repo.
+    automated: {}
+    syncOptions:
+      - CreateNamespace=true
