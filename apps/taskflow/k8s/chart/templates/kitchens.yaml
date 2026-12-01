@@ -24,8 +24,6 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: taskflow-py
-  annotations:
-    gitops-proof: "23a"
   labels:
     {{- include "taskflow.labels" . | nindent 4 }}
     app: taskflow-py
