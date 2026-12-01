@@ -12,7 +12,7 @@
 *(derived on every run — never hand-edited)*
 - last: day-23 (2026-11-25 — k3s-helm-gitops) → notes/day-23-k3s-helm-gitops-2026-11-25-1547.md
 - git: dev
-- open debts: 23a → debt.md (triggers, not dates)
+- open debts: none
 - next: → build ledger 'What's built vs. what's next' (product/taskflow/taskflow-build.md) — its first ⏳ row is the day
 
 ## Docs map (everything in this tree)
