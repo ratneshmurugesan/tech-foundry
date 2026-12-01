@@ -51,6 +51,9 @@ REGISTRY ?= ghcr.io/ratneshmurugesan
 # Stable tunnel (Cloudflare named tunnel on the box) — survives IP churn.
 TUNNEL_URL ?= https://taskflow.ratnesh-foundry.space
 
+# ArgoCD version, pinned for a reproducible install.yaml (bump deliberately).
+ARGOCD_VERSION ?= v3.6.3
+
 .PHONY: help k3d-up images helm-deploy argocd-up argocd-sync wait-healthy status k3d-down vm-deploy
 
 help: ## show this help
@@ -93,9 +96,13 @@ helm-deploy: ## 3 — helm upgrade --install + wait 4/4 Ready (the fast loop)
 
 argocd-up: ## 4 — install ArgoCD + the repo creds secret (needs ARGOCD_PAT)
 	@test -n "$(ARGOCD_PAT)" || { echo "set ARGOCD_PAT=<GitHub PAT with repo read> — ArgoCD clones with it"; exit 1; }
-	helm repo add argocd https://argoproj.github.io/argo-cd 2>/dev/null || true
-	helm repo update 2>/dev/null || true
-	helm upgrade --install argocd argocd/argo-cd -n argocd --create-namespace
+	# ArgoCD is installed from the official install.yaml, NOT the helm chart:
+	# the chart repo (argoproj.github.io/argo-cd) is gone (404) — the project's
+	# own docs now mandate `kubectl apply install.yaml`. --server-side
+	# --force-conflicts are required (CRD size limit). Pinned via ARGOCD_VERSION.
+	kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -
+	kubectl -n argocd apply --server-side --force-conflicts \
+	  -f https://raw.githubusercontent.com/argoproj/argo-cd/$(ARGOCD_VERSION)/manifests/install.yaml
 	kubectl -n argocd create secret generic taskflow-repo \
 	  --from-literal=username=git \
 	  --from-literal=password='$(ARGOCD_PAT)' \
