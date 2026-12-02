@@ -167,7 +167,7 @@ flowchart LR
 | **Parity closeout** (members-POST parity + compose `/health`; 20a/20b closed, 20c dropped) | ✅ shipped day-21 (the 3 day-20 debts resolved — **20a** the real members-POST crack fixed in both kitchens, **20b** compose now probes `/health`, **20c** dropped as a false alarm) |
 | **Cellar RLS** (per-request identity stamp + non-owner `taskflow_app` role + five row-level policies; the cellar enforces "see only your own") | ✅ **shipped day-22** (ADR-017 — the door stamps the badge, the session carries it via `set_config`, RLS binds the non-owner role; `__doorless__` sentinel for dev/webhook/bootstrap; `ON_ERROR_STOP on` so a half-locked cellar never boots) |
 | **K3s/Helm** (Make it Right — the k3d loop) | ✅ **shipped day-23** (no new ADR — the chart/Makefile choices are documented in `k8s/README.md`: one `make k3d-up` brings up the cluster, `helm upgrade --install` renders the umbrella chart, all 4 workloads `Running`; the cellar PVC + `ON_ERROR_STOP` init survive the move) |
-| **GitOps hand-off** (ArgoCD watching the repo) | ✅ **shipped day-23** (ArgoCD v3.6.3 installed via `install.yaml` — the helm chart repo is 404; push→sync proven: `git push` → ArgoCD detects → annotation lands on the live Deployment; revert→selfHeal proven: revert push → annotation removed from the cluster) |
+| **GitOps hand-off** (ArgoCD watching the repo) | ✅ **shipped day-23, proven 2026-12-01** (ArgoCD v3.6.3 installed via `install.yaml` — the helm chart repo is 404; push→sync proven: `git push` → ArgoCD detects → annotation lands on the live Deployment; revert→selfHeal proven: revert push → annotation removed from the cluster) |
 
 ---
 
