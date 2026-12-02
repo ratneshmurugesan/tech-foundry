@@ -41,18 +41,22 @@ docs_v2/
    better than a wrong one — that is why the EOD step is a script, not a memory.
 
 ## The EOD procedure (the entire ritual; ~5 minutes)
-1. **Note** — `notes/day-NN-<theme>-<YYYY-MM-DD>-<HHMM>.md`: built / didn't-build /
-   decisions / debt (3–5 lines), shaped like `../docs/notes/TEMPLATE.md`.
-2. **ADR** — only if a real *code/tech* decision was made: `adrs/adr-NNN-…-theme.md`
+1. **Transcript** — only if the terminal did the work: you paste the commands I ran
+   (tracked through the day) + their output; I collate them into the note's
+   `## Terminal Log` (see `daily-flow.md` §Terminal Log). Quiet days skip it.
+2. **Note** — `notes/day-NN-<theme>-<YYYY-MM-DD>-<HHMM>.md`: built / didn't-build /
+   decisions / debt (3–5 lines), shaped like `../docs/notes/TEMPLATE.md`. On a
+   deploy/debug day, the `## Terminal Log` you pasted in step 1 is collated in here.
+3. **ADR** — only if a real *code/tech* decision was made: `adrs/adr-NNN-…-theme.md`
    (ADR-lite, 12 lines; shape in `../docs/adrs/TEMPLATE.md`). Doc-format or
    process changes get a line in the note, never an ADR.
-3. **Debt** — one `debt.md` row update: anything deferred *becomes* a row;
+4. **Debt** — one `debt.md` row update: anything deferred *becomes* a row;
    anything claimed/closed flips status to `done (link note)` or `dropped (link ADR)`.
-4. **Build ledger** — one row in `product/taskflow/taskflow-build.md` §5 (the *living*
+5. **Build ledger** — one row in `product/taskflow/taskflow-build.md` §5 (the *living*
    roadmap; `../docs/roadmaps/v4/master.md` is frozen v1 history since ADR-013 — never the target).
-5. **Ledger** — only if a new pattern landed: move it horizon→in-use in
+6. **Ledger** — only if a new pattern landed: move it horizon→in-use in
    `product/taskflow/design-pattern-ledger.md` (a 30-second move; a no-op most days).
-6. **Manifest** — `sh gen_llms.sh`, then `git add -A` and **show the diff + propose the
+7. **Manifest** — `sh gen_llms.sh`, then `git add -A` and **show the diff + propose the
    message**. Rule 13: the agent never commits; the commit is the human's act.
 
 No 25-step ritual. Rules 1 and 2 do the work; the procedure is just the

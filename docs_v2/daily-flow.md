@@ -32,14 +32,15 @@
                           │
                           ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│  EVENING (closeout) — ~5 min, the 6 EOD steps                   │
+│  EVENING (closeout) — ~5 min, the 7 EOD steps                   │
 │                                                                 │
-│  1. Note   — 3–5 lines: built / didn't / decisions / debt       │
-│  2. ADR    — only if a real decision was made (12 lines)        │
-│  3. Debt   — one row in debt.md (add / flip / prune on close)   │
-│  4. Roadmap— one line in build ledger §5 (taskflow-build.md)    │
-│  5. Ledger — only if a new pattern landed (horizon→in-use)      │
-│  6. Manifest— `sh docs_v2/gen_llms.sh`                          │
+│  1. Transcript — only if: you paste the commands I ran          │
+│  2. Note   — 3–5 lines + Terminal Log: built / didn't / debt    │
+│  3. ADR    — only if a real decision was made (12 lines)        │
+│  4. Debt   — one row in debt.md (add / flip / prune on close)   │
+│  5. Roadmap— one line in build ledger §5 (taskflow-build.md)    │
+│  6. Ledger — only if a new pattern landed (horizon→in-use)      │
+│  7. Manifest— `sh docs_v2/gen_llms.sh`                          │
 │                                                                 │
 │  Then: git add -A → agent shows diff + proposes message         │
 │  YOU commit.                                                    │
@@ -77,11 +78,36 @@ Everything else is the actual work.
 
 ---
 
+## Terminal Log (optional — for days the terminal did the work)
+
+The 3–5 line note says *what* happened. On days where the **terminal** is the
+story — a deploy loop, a long debug, a cluster bring-up — the *how* lives in a
+`## Terminal Log` section in the note. It's the raw transcript, collated:
+
+- **You track, then paste.** During the day you keep a running eye on the commands
+  I run (they land in your terminal history — no extra work). At closeout you paste
+  them + their output into the chat — yours mainly, mine if I ran them in the hidden
+  terminal.
+- **I collate** them into the note's `## Terminal Log`: grouped by phase, each
+  beat under a `###` heading with a one-line *why*, the command verbatim, and the
+  key output — trimmed to the signal (drop the noise, keep the receipts).
+- **Keep it true.** The transcript is a *receipt*, not a story — commands and
+  output stay verbatim; the picture (the `###` beat + the one-line why) hangs
+  *around* them, never inside them. Same rule as the note's other receipts.
+
+Skip it on a quiet day (no terminal worth logging) — the 3–5 lines are enough.
+The day-23 note is the worked example (k3d bring-up + the GitOps closeout).
+
+---
+
 ## Practical tips to stay in budget
 
 - **Don't over-write the note.** 3–5 lines. "Built X, Y. Decided Z (ADR-016).
   Debt 16b still open." Done. If you find yourself writing a paragraph,
   you're re-deriving instead of recording.
+- **The Terminal Log is "only if."** On a deploy/debug day, paste the transcript
+  and I collate it into the note's `## Terminal Log` section — the note is the
+  *what*, the log is the *how*. Quiet days skip it (see §Terminal Log).
 - **ADR only for *code/tech* decisions.** If you just built what the roadmap
   said, no ADR. Doc-format or process changes get a line in the note — never
   an ADR file. The step is "only if" — skipping it is valid.
@@ -100,7 +126,7 @@ Everything else is the actual work.
 |-------|----------|----------|-------|
 | Kickoff | ~10–15 min (read all notes in order) | ~3 min (read manifest) | ~7–12 min |
 | Work | same | same | — |
-| Closeout | ~25–40 min (7-section note + README scan + draft prompt) | ~5 min (6 steps, 2 "only if") | ~20–35 min |
+| Closeout | ~25–40 min (7-section note + README scan + draft prompt) | ~5 min (7 steps, 3 "only if") | ~20–35 min |
 | **Total ritual** | **~35–55 min** | **~8 min** | **~27–47 min/day** |
 
 Over a 10-day sprint: **~5–8 hours** of ritual reclaimed. And the gap
