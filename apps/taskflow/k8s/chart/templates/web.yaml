@@ -13,6 +13,12 @@ metadata:
     app: taskflow-web
 spec:
   replicas: {{ .Values.replicas.web }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- range . }}
+    - name: {{ . }}
+    {{- end }}
+  {{- end }}
   selector:
     matchLabels:
       app: taskflow-web

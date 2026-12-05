@@ -357,7 +357,7 @@ whole design: the override file is a diff, not a copy.
 
 ---
 
-### 7.4 `chart/values.vm.yaml` — the $0 VM target (10 lines)
+### 7.4 `chart/values.vm.yaml` — the $0 VM target (19 lines)
 
 **What:** the twin of 7.3 for the box. **Why:** the VM **can't build** images
 (no dev toolchain on a $0 box), so it *pulls* from ghcr — the exact opposite of
@@ -365,7 +365,9 @@ k3d's `Never`.
 
 | Lines | Override | Why |
 |---|---|---|
-| 4–10 | `pullPolicy: IfNotPresent` on all 3 images | pull the ghcr tag on first boot, reuse the cached one after; a new tag (new push) still triggers a re-pull. The Makefile's `vm-deploy` sets the full `ghcr.io/…` repositories via `--set`, so this file only fixes the *policy*. |
+| 3–8 | `pullPolicy: IfNotPresent` on all 3 images | pull the ghcr tag on first boot, reuse the cached one after; a new tag (new push) still triggers a re-pull. The Makefile's `vm-deploy` sets the full `ghcr.io/…` repositories via `--set`, so this file only fixes the *policy*. |
+| 12–13 | `imagePullSecrets: [ghcr-pull]` | the ghcr packages are **private** — the box pulls with a `dockerconfigjson` secret the Makefile creates from `GHCR_USER` + `GITHUB_TOKEN`. k3d leaves this empty (it imports images locally, `pullPolicy: Never`). |
+| 18–19 | `ingress.host: taskflow-k8s.ratnesh-foundry.space` | the k3s stack's **own** hostname — distinct from compose's two (`taskflow-fe` / `taskflow`) so the two stacks run side by side without a tunnel fight. |
 
 **k3d vs vm, side by side** — same chart, opposite pull strategies:
 
@@ -511,7 +513,7 @@ reverts hand edits.
 |---|---|---|---|
 | 32–38 | `CLUSTER`/`NS`/`CHART`/`APP`/`CELLAR`/`TAG`/`INGRESS_HOST` | `taskflow` / `taskflow` / `k8s/chart` / `k8s/argocd/application.yaml` / `cellar.sql` / `latest` / `taskflow.local` | one place to rename the world; `TAG ?=` so `make images TAG=v2` works |
 | 41–44 | `AUTH0_DOMAIN`/`AUDIENCE`/`CLIENT_ID` | the dev tenant; client id **scooped from `web/.env.local`** via `$(shell sed …)` | the SPA bakes `NEXT_PUBLIC_*` at build time; the client id lives in the gitignored `.env.local` (compose reads it too) — the Makefile reads the *same* file so both paths bake the same door. The `images` target hard-fails if it's missing ("the SPA would bake in an empty door"). |
-| 47–52 | `SSH_KEY`/`BOX_HOST`/`BOX_REPO`/`REGISTRY`/`TUNNEL_URL` | the $0 VM's coordinates | `vm-deploy`'s inputs; `TUNNEL_URL` is the Cloudflare named tunnel — survives the box's IP churn |
+| 46–57 | `SSH_KEY`/`BOX_HOST`/`BOX_REPO`/`REGISTRY`/`GHCR_USER`/`VM_HOST` | the $0 VM's coordinates | `vm-deploy`'s inputs; `GHCR_USER` + `GITHUB_TOKEN` build the `ghcr-pull` secret; `VM_HOST` is the k3s stack's **own** tunnel hostname (distinct from compose's two) — survives the box's IP churn |
 
 **Targets:**
 
@@ -526,7 +528,7 @@ reverts hand edits.
 | 116–128 | `wait-healthy` | polls pod Ready conditions, 60 × 5s, breaks at 4/4 | on failure it dumps `get pods -o wide` + the last 15 events — the two artifacts that explain 90% of boot failures. |
 | 130–134 | `status` | pods + Application + ingress in one shot | the "is it alive" check; tolerates ArgoCD not being installed yet |
 | 136–137 | `k3d-down` | `k3d cluster delete` | tears down cluster + imported images; **the repo is untouched** — everything is reproducible from git |
-| 139–168 | `vm-deploy` | guards on `GITHUB_TOKEN`, builds + pushes 3 images to ghcr, ssh's to the box: `git fetch && reset --hard origin/dev`, `helm upgrade --install` with `values.vm.yaml` + ghcr repos + `--set-file`, then health-checks the tunnel URL | the $0 VM path (ADR-016's box, now running k3s). The box gets the app by *pulling the repo and the images* — no artifact shipping. The tunnel health loop (24 × 5s) accepts 200 or 204. |
+| 150–210 | `vm-deploy` | guards on `GITHUB_TOKEN`, builds + pushes 3 images to ghcr, creates the `ghcr-pull` secret on the box (from `GHCR_USER` + `GITHUB_TOKEN`), checks k3s/helm/kubectl, ssh's to the box: `git fetch && reset --hard origin/dev`, `helm upgrade --install` with `values.vm.yaml` + ghcr repos + tags + `ingress.host=$(VM_HOST)` + `--set-file`, waits for the rollouts, then street-proofs `https://$(VM_HOST)/workspaces` | the $0 VM path (ADR-016's box, now running k3s). The box gets the app by *pulling the repo and the images* — no artifact shipping. The pull secret is what lets the box fetch the **private** ghcr images. The rollout wait surfaces an `ImagePullBackOff` loudly (not as an opaque tunnel 404); the street proof curls `/workspaces` (the web root 404s for non-JS clients), 24 × 5s, accepts 200 or 204. |
 
 **The loop, as a state machine:**
 

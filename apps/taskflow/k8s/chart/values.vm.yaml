@@ -8,3 +8,17 @@ images:
     pullPolicy: IfNotPresent
   web:
     pullPolicy: IfNotPresent
+
+# The ghcr packages are PRIVATE: the box pulls with a dockerconfigjson secret.
+# The Makefile's vm-deploy creates `ghcr-pull` on the box from GHCR_USER +
+# GITHUB_TOKEN (never committed). k3d leaves imagePullSecrets empty (it imports
+# images locally, pullPolicy Never) — the two targets stay deliberately distinct.
+imagePullSecrets:
+  - ghcr-pull
+
+# The k3s stack's OWN public hostname — deliberately distinct from compose's two
+# (taskflow-fe / taskflow) so the two stacks can run side by side without
+# fighting over the Cloudflare tunnel. Traefik routes on this Host header; the
+# tunnel routes it to :80. Must match the Makefile's VM_HOST.
+ingress:
+  host: taskflow-k8s.ratnesh-foundry.space

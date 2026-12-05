@@ -109,6 +109,12 @@ spec:
   template:
     spec:
       restartPolicy: Never
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
       # 1) db-push: the ts image has drizzle-kit (compose reuses ./ts for this).
       #    Connects as the OWNER (postgres) — drizzle owns the schema (DDL).
       initContainers:

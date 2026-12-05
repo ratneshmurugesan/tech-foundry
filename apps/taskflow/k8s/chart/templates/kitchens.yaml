@@ -29,6 +29,12 @@ metadata:
     app: taskflow-py
 spec:
   replicas: {{ .Values.replicas.py }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- range . }}
+    - name: {{ . }}
+    {{- end }}
+  {{- end }}
   selector:
     matchLabels:
       app: taskflow-py
@@ -103,6 +109,12 @@ metadata:
     app: taskflow-ts
 spec:
   replicas: {{ .Values.replicas.ts }}
+  {{- with .Values.imagePullSecrets }}
+  imagePullSecrets:
+    {{- range . }}
+    - name: {{ . }}
+    {{- end }}
+  {{- end }}
   selector:
     matchLabels:
       app: taskflow-ts

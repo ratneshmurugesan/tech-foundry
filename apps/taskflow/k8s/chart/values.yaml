@@ -16,6 +16,13 @@ images:
     tag: latest
     port: 3000
 
+# --- image pull auth ---
+# Empty by default: k3d imports images locally (pullPolicy Never) and needs no
+# registry credential. values.vm.yaml sets [ghcr-pull] for the $0 VM, whose ghcr
+# packages are private. Referenced from every pod spec that pulls a ghcr image
+# (the web, py, ts Deployments + the cellar-init Job's db-push container).
+imagePullSecrets: []
+
 replicas:
   py: 1
   ts: 1

@@ -45,11 +45,16 @@ AUTH0_CLIENT_ID ?= $(shell sed -n 's/^NEXT_PUBLIC_AUTH0_CLIENT_ID=//p' web/.env.
 
 # The $0 VM (ADR-016's box) — the vm-deploy path.
 SSH_KEY  ?= $(HOME)/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
-BOX_HOST ?= ubuntu@ec2-13-222-127-242.compute-1.amazonaws.com
+BOX_HOST ?= ubuntu@ec2-54-242-233-117.compute-1.amazonaws.com
 BOX_REPO ?= ~/tech-foundry
 REGISTRY ?= ghcr.io/ratneshmurugesan
-# Stable tunnel (Cloudflare named tunnel on the box) — survives IP churn.
-TUNNEL_URL ?= https://taskflow.ratnesh-foundry.space
+# The ghcr username (= the registry owner). Builds the pull secret on the box;
+# pair with GITHUB_TOKEN (needs read:packages — write:packages implies it).
+GHCR_USER ?= ratneshmurugesan
+# The k3s stack's OWN public hostname — distinct from compose's two
+# (taskflow-fe / taskflow) so the two stacks run side by side, no tunnel fight.
+# Must match values.vm.yaml's ingress.host. The tunnel routes it to :80 (Traefik).
+VM_HOST ?= taskflow-k8s.ratnesh-foundry.space
 
 # ArgoCD version, pinned for a reproducible install.yaml (bump deliberately).
 ARGOCD_VERSION ?= v3.6.3
@@ -156,7 +161,25 @@ vm-deploy: ## the $0 VM (k3s) path: build+push to ghcr, helm upgrade on the box
 	docker push $(REGISTRY)/taskflow-ts:$(TAG)
 	docker push $(REGISTRY)/taskflow-web:$(TAG)
 	ssh -i $(SSH_KEY) -o BatchMode=yes $(BOX_HOST) \
-	  "command -v k3s >/dev/null || { echo 'k3s not on the box yet (it runs compose, ADR-016) — install k3s + helm first'; exit 1; }"
+	  "command -v k3s >/dev/null || { echo 'k3s not on the box yet (it runs compose, ADR-016) — install k3s + helm + kubectl first'; exit 1; }; \
+	   command -v helm >/dev/null || { echo 'helm not on the box — install it first (see k8s/README.md §8)'; exit 1; }; \
+	   command -v kubectl >/dev/null || { echo 'kubectl not on the box — install it (or symlink k3s kubectl)'; exit 1; }"
+	# The ghcr packages are private: build a dockerconfigjson on the Mac from
+	# GHCR_USER + GITHUB_TOKEN, ship it to the box, apply it as `ghcr-pull`
+	# (idempotent: re-running refreshes the token). `@` keeps the token out of
+	# the echoed command; the temp file is cleaned up on both ends.
+	@echo "creating the ghcr pull secret on the box"
+	@GHCR_AUTH=$$(printf '%s:%s' '$(GHCR_USER)' '$(GITHUB_TOKEN)' | base64 | tr -d '\n') && \
+	 printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$$GHCR_AUTH" > /tmp/ghcr-pull-config.json
+	@scp -i $(SSH_KEY) -o BatchMode=yes /tmp/ghcr-pull-config.json $(BOX_HOST):/tmp/ghcr-pull-config.json
+	# kubectl >= 1.37 removed `create secret --from-file`, so build the
+	# dockerconfigjson Secret as YAML (base64 of the shipped file) and `apply` it.
+	@ssh -i $(SSH_KEY) -o BatchMode=yes $(BOX_HOST) \
+	   "kubectl create namespace $(NS) --dry-run=client -o yaml | kubectl apply -f - && \
+	    B64=\$(base64 < /tmp/ghcr-pull-config.json | tr -d '\n') && \
+	    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: ghcr-pull\n  namespace: $(NS)\ntype: kubernetes.io/dockerconfigjson\ndata:\n  .dockerconfigjson: %s\n' \"\$B64\" | kubectl apply -n $(NS) -f - && \
+	    rm -f /tmp/ghcr-pull-config.json"
+	@rm -f /tmp/ghcr-pull-config.json
 	ssh -i $(SSH_KEY) -o BatchMode=yes $(BOX_HOST) \
 	  "cd $(BOX_REPO) && git fetch origin && git reset --hard origin/dev && \
 	   helm upgrade --install taskflow apps/taskflow/k8s/chart -n $(NS) --create-namespace \
@@ -164,12 +187,26 @@ vm-deploy: ## the $0 VM (k3s) path: build+push to ghcr, helm upgrade on the box
 	   --set-file cellarSql=apps/taskflow/cellar.sql \
 	   --set images.py.repository=$(REGISTRY)/taskflow-py \
 	   --set images.ts.repository=$(REGISTRY)/taskflow-ts \
-	   --set images.web.repository=$(REGISTRY)/taskflow-web"
-	@echo "health check via tunnel: $(TUNNEL_URL)"
+	   --set images.web.repository=$(REGISTRY)/taskflow-web \
+	   --set images.py.tag=$(TAG) --set images.ts.tag=$(TAG) --set images.web.tag=$(TAG) \
+	   --set ingress.host=$(VM_HOST)"
+	# A clear failure mode: wait for the workloads to be Ready on the box. An
+	# ImagePullBackOff (bad/missing pull secret) surfaces HERE, not as an opaque
+	# tunnel 404. `rollout status` returns non-zero on timeout -> make stops.
+	@echo "waiting for the cellar + kitchens to be ready (on the box)"
+	ssh -i $(SSH_KEY) -o BatchMode=yes $(BOX_HOST) \
+	  "kubectl -n $(NS) rollout status statefulset/taskflow-cellar --timeout=180s && \
+	   kubectl -n $(NS) rollout status deploy/taskflow-py --timeout=120s && \
+	   kubectl -n $(NS) rollout status deploy/taskflow-ts --timeout=120s && \
+	   kubectl -n $(NS) rollout status deploy/taskflow-web --timeout=120s && \
+	   kubectl get pods -n $(NS)"
+	# The street is the test: curl from THIS machine. /workspaces (not /): the
+	# web root 404s for non-JS clients (the documented quirk), /workspaces is 200.
+	@echo "street proof: https://$(VM_HOST)/workspaces"
 	@ok=0; \
 	for i in $$(seq 1 24); do \
-	  code=$$(curl -s -o /dev/null -w '%{http_code}' $(TUNNEL_URL)/ 2>/dev/null || echo 000); \
+	  code=$$(curl -s -o /dev/null -w '%{http_code}' https://$(VM_HOST)/workspaces 2>/dev/null || echo 000); \
 	  if [ "$$code" = "200" ] || [ "$$code" = "204" ]; then ok=1; echo "tunnel OK ($$code) after ~$$((i*5))s"; break; fi; \
 	  echo "  ... $$code"; sleep 5; \
 	done; \
-	if [ "$$ok" != 1 ]; then echo "tunnel health check FAILED (last: $$code)"; exit 1; fi
+	if [ "$$ok" != 1 ]; then echo "street check FAILED (last: $$code) — is the tunnel route for $(VM_HOST) -> :80 configured?"; exit 1; fi
