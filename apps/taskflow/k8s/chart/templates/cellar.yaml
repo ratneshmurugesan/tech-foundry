@@ -115,9 +115,22 @@ spec:
         - name: {{ . }}
         {{- end }}
       {{- end }}
-      # 1) db-push: the ts image has drizzle-kit (compose reuses ./ts for this).
-      #    Connects as the OWNER (postgres) — drizzle owns the schema (DDL).
       initContainers:
+        # 0) wait-for-cellar: the Job runs on the post-install hook, BEFORE the
+        #    cellar StatefulSet is Ready (postgres takes ~10-30s to init its data
+        #    dir on first boot). Without this guard db-push races the cellar and
+        #    fails to connect -> BackoffLimitExceeded -> helm rolls back. This is
+        #    the K8s replacement for compose's `depends_on: taskflow-cellar (healthy)`.
+        #    pg_isready needs no password (it only checks the server accepts
+        #    connections); the schema is created by db-push, so we don't check tables.
+        - name: wait-for-cellar
+          image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
+          command:
+            - sh
+            - -c
+            - until pg_isready -U postgres -h taskflow-cellar >/dev/null 2>&1; do sleep 2; done
+        # 1) db-push: the ts image has drizzle-kit (compose reuses ./ts for this).
+        #    Connects as the OWNER (postgres) — drizzle owns the schema (DDL).
         - name: db-push
           image: "{{ .Values.images.ts.repository }}:{{ .Values.images.ts.tag }}"
           {{- with .Values.images.ts.pullPolicy }}

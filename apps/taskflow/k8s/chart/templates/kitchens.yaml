@@ -29,12 +29,6 @@ metadata:
     app: taskflow-py
 spec:
   replicas: {{ .Values.replicas.py }}
-  {{- with .Values.imagePullSecrets }}
-  imagePullSecrets:
-    {{- range . }}
-    - name: {{ . }}
-    {{- end }}
-  {{- end }}
   selector:
     matchLabels:
       app: taskflow-py
@@ -44,6 +38,12 @@ spec:
         {{- include "taskflow.labels" . | nindent 8 }}
         app: taskflow-py
     spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
       initContainers:
         {{- include "taskflow.waitForCellar" . | nindent 8 }}
       containers:
@@ -109,12 +109,6 @@ metadata:
     app: taskflow-ts
 spec:
   replicas: {{ .Values.replicas.ts }}
-  {{- with .Values.imagePullSecrets }}
-  imagePullSecrets:
-    {{- range . }}
-    - name: {{ . }}
-    {{- end }}
-  {{- end }}
   selector:
     matchLabels:
       app: taskflow-ts
@@ -124,6 +118,12 @@ spec:
         {{- include "taskflow.labels" . | nindent 8 }}
         app: taskflow-ts
     spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
       initContainers:
         {{- include "taskflow.waitForCellar" . | nindent 8 }}
       containers:

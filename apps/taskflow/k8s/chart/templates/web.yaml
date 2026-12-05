@@ -13,12 +13,6 @@ metadata:
     app: taskflow-web
 spec:
   replicas: {{ .Values.replicas.web }}
-  {{- with .Values.imagePullSecrets }}
-  imagePullSecrets:
-    {{- range . }}
-    - name: {{ . }}
-    {{- end }}
-  {{- end }}
   selector:
     matchLabels:
       app: taskflow-web
@@ -28,6 +22,12 @@ spec:
         {{- include "taskflow.labels" . | nindent 8 }}
         app: taskflow-web
     spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- range . }}
+        - name: {{ . }}
+        {{- end }}
+      {{- end }}
       # Mirrors compose's `depends_on: taskflow-ts (healthy)`: the web is a pure
       # proxy to the TS kitchen, so it waits for that kitchen to answer /health.
       initContainers:

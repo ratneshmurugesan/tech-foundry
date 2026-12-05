@@ -164,22 +164,26 @@ vm-deploy: ## the $0 VM (k3s) path: build+push to ghcr, helm upgrade on the box
 	  "command -v k3s >/dev/null || { echo 'k3s not on the box yet (it runs compose, ADR-016) — install k3s + helm + kubectl first'; exit 1; }; \
 	   command -v helm >/dev/null || { echo 'helm not on the box — install it first (see k8s/README.md §8)'; exit 1; }; \
 	   command -v kubectl >/dev/null || { echo 'kubectl not on the box — install it (or symlink k3s kubectl)'; exit 1; }"
-	# The ghcr packages are private: build a dockerconfigjson on the Mac from
-	# GHCR_USER + GITHUB_TOKEN, ship it to the box, apply it as `ghcr-pull`
-	# (idempotent: re-running refreshes the token). `@` keeps the token out of
-	# the echoed command; the temp file is cleaned up on both ends.
+	# The ghcr packages are private. kubectl >= 1.37 removed `create secret
+	# --from-file`, so we build the dockerconfigjson Secret as YAML. We build
+	# the COMPLETE manifest on the Mac (GHCR_USER + GITHUB_TOKEN) and ship that
+	# static file, then `kubectl apply -f` it on the box. No remote command
+	# substitution / printf: the earlier `B64=$(base64 ...)` inside the
+	# double-quoted ssh arg was eaten by the LOCAL shell before it reached the
+	# box (it arrived as `\64`). A static file has nothing for a shell to mangle.
+	# Idempotent: re-running refreshes the token. The token is base64 (reversible)
+	# but only lives in /tmp on both ends and is deleted after. `@` keeps it out
+	# of the echoed command.
 	@echo "creating the ghcr pull secret on the box"
 	@GHCR_AUTH=$$(printf '%s:%s' '$(GHCR_USER)' '$(GITHUB_TOKEN)' | base64 | tr -d '\n') && \
-	 printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$$GHCR_AUTH" > /tmp/ghcr-pull-config.json
-	@scp -i $(SSH_KEY) -o BatchMode=yes /tmp/ghcr-pull-config.json $(BOX_HOST):/tmp/ghcr-pull-config.json
-	# kubectl >= 1.37 removed `create secret --from-file`, so build the
-	# dockerconfigjson Secret as YAML (base64 of the shipped file) and `apply` it.
+	 B64=$$(printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$$GHCR_AUTH" | base64 | tr -d '\n') && \
+	 printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: ghcr-pull\n  namespace: $(NS)\ntype: kubernetes.io/dockerconfigjson\ndata:\n  .dockerconfigjson: %s\n' "$$B64" > /tmp/ghcr-pull-secret.yaml
+	@scp -i $(SSH_KEY) -o BatchMode=yes /tmp/ghcr-pull-secret.yaml $(BOX_HOST):/tmp/ghcr-pull-secret.yaml
 	@ssh -i $(SSH_KEY) -o BatchMode=yes $(BOX_HOST) \
 	   "kubectl create namespace $(NS) --dry-run=client -o yaml | kubectl apply -f - && \
-	    B64=\$(base64 < /tmp/ghcr-pull-config.json | tr -d '\n') && \
-	    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: ghcr-pull\n  namespace: $(NS)\ntype: kubernetes.io/dockerconfigjson\ndata:\n  .dockerconfigjson: %s\n' \"\$B64\" | kubectl apply -n $(NS) -f - && \
-	    rm -f /tmp/ghcr-pull-config.json"
-	@rm -f /tmp/ghcr-pull-config.json
+	    kubectl apply -n $(NS) -f /tmp/ghcr-pull-secret.yaml && \
+	    rm -f /tmp/ghcr-pull-secret.yaml"
+	@rm -f /tmp/ghcr-pull-secret.yaml
 	ssh -i $(SSH_KEY) -o BatchMode=yes $(BOX_HOST) \
 	  "cd $(BOX_REPO) && git fetch origin && git reset --hard origin/dev && \
 	   helm upgrade --install taskflow apps/taskflow/k8s/chart -n $(NS) --create-namespace \
