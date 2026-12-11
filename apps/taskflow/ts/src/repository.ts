@@ -61,23 +61,29 @@ class PostgresRepository {
             const id = generateId()
             // Creator is minted as owner in ONE transaction — closes the orphan-creator window of
             // saveWorkspace + a separate member insert as two commits (mirrors py save_workspace_with_owner).
-            const rows = await db.transaction(async (tx) => {
-                const ws = await tx
-                    .insert(workspaces)
-                    .values({ id, name })
-                    .returning()
-                await tx
-                    .insert(workspaceMembers)
-                    .values({ id: generateId(), workspace_id: id, user_id: sub, role: "owner" })
-                return ws
-            })
+            // A reserved postgres.js connection is a bare Sql instance with NO .begin, so drizzle's
+            // db.transaction() (which calls client.begin) throws "this.client.begin is not a function".
+            // Drive BEGIN/COMMIT/ROLLBACK on the same reserved connection instead: the doorless
+            // session stamp applies to every statement on it, so the two INSERTs still commit atomically.
+            await conn.unsafe("BEGIN")
+            const ws = await db
+                .insert(workspaces)
+                .values({ id, name })
+                .returning()
+            await db
+                .insert(workspaceMembers)
+                .values({ id: generateId(), workspace_id: id, user_id: sub, role: "owner" })
+            await conn.unsafe("COMMIT")
 
             return {
-                id: rows[0].id,
-                name: rows[0].name,
-                plan_tier: rows[0].plan_tier as string,
-                created_at: rows[0].created_at as Date
+                id: ws[0].id,
+                name: ws[0].name,
+                plan_tier: ws[0].plan_tier as string,
+                created_at: ws[0].created_at as Date
             }
+        } catch (err) {
+            await conn.unsafe("ROLLBACK").catch(() => {})
+            throw err
         } finally {
             await conn.unsafe("SELECT set_config('app.current_user_id', '', false)").catch(() => {})
             conn.release()
