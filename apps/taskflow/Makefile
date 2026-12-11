@@ -48,6 +48,10 @@ SSH_KEY  ?= $(HOME)/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
 BOX_HOST ?= ubuntu@ec2-54-242-233-117.compute-1.amazonaws.com
 BOX_REPO ?= ~/tech-foundry
 REGISTRY ?= ghcr.io/ratneshmurugesan
+# The box is x86_64; the Mac is arm64. vm-deploy builds for the BOX's arch
+# (QEMU-emulated on the Mac) so the images it pulls can actually run there.
+# (The local k3d `images` target stays host-arch/arm64 — it imports, never pulls.)
+VM_PLATFORM ?= linux/amd64
 # The ghcr username (= the registry owner). Builds the pull secret on the box;
 # pair with GITHUB_TOKEN (needs read:packages — write:packages implies it).
 GHCR_USER ?= ratneshmurugesan
@@ -149,9 +153,9 @@ k3d-down: ## tear it all down (cluster + images; the repo is untouched)
 
 vm-deploy: ## the $0 VM (k3s) path: build+push to ghcr, helm upgrade on the box
 	@test -n "$(GITHUB_TOKEN)" || { echo "set GITHUB_TOKEN (ghcr push)"; exit 1; }
-	docker build -t $(REGISTRY)/taskflow-py:$(TAG) ./py
-	docker build -t $(REGISTRY)/taskflow-ts:$(TAG) ./ts
-	docker build -t $(REGISTRY)/taskflow-web:$(TAG) \
+	docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-py:$(TAG) ./py
+	docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-ts:$(TAG) ./ts
+	docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-web:$(TAG) \
 	  --build-arg NEXT_PUBLIC_AUTH0_DOMAIN=$(AUTH0_DOMAIN) \
 	  --build-arg NEXT_PUBLIC_AUTH0_CLIENT_ID=$(AUTH0_CLIENT_ID) \
 	  --build-arg NEXT_PUBLIC_AUTH0_AUDIENCE=$(AUTH0_AUDIENCE) \

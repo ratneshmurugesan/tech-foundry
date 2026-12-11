@@ -56,27 +56,137 @@ spec:
         {{- include "taskflow.labels" . | nindent 8 }}
         app: taskflow-cellar
     spec:
+      # Runs as the postgres user (999), NOT root. On this k3s node the official
+      # entrypoint is unusable by EITHER privilege path (the 2026-12-07 finding):
+      #   - as root  -> the entrypoint's `gosu postgres` busy-loops at 100% CPU
+      #     (no child ever spawned) => the 45h "Running 0/1" hang.
+      #   - as 999   -> the entrypoint's temp-server `pg_ctl stop` hits EPERM
+      #     (the node's AppArmor blocks a non-root process from signaling another
+      #     non-root process) => the pod Error-loops.
+      # So we BYPASS the entrypoint and run `postgres` directly, doing init +
+      # DB-creation by hand (no gosu, no temp-server, no pg_ctl).
+      #
+      # appArmorProfile: Unconfined — the 2026-12-11 finding. The node's
+      # AppArmor profile blocks ALL inter-process signaling for confined
+      # containers (proven with scratch pods: `kill` of a same-UID child ->
+      # EPERM under the default profile, exit 0 when Unconfined). That breaks
+      # postgres INTERNALLY: `pg_reload_conf()` (backend->postmaster SIGHUP)
+      # and the end-of-recovery checkpoint (postmaster->checkpointer) both
+      # fail "Permission denied" => recovery never finishes => liveness
+      # SIGKILLs => the 102-restart crash loop. Unconfined restores signaling.
+      # (postgres must stay 999 — the binary refuses to run as root.)
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        appArmorProfile:
+          type: Unconfined
+      initContainers:
+        # The local-path volume is root-owned when fresh; make it 999-writable
+        # before initdb (initdb as 999 cannot write a root-owned directory).
+        - name: chown-data
+          image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
+          command: ["sh", "-c", "chown -R 999:999 /var/lib/postgresql/data"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+        # initdb only on first boot (idempotent: skips when the cluster exists).
+        # trust auth is fine here: the cellar is a ClusterIP Service (never
+        # exposed; only the web sits behind the tunnel), so in-cluster trust is
+        # safe for this $0 dev stack. RLS (ADR-017) still binds per-role.
+        - name: initdb
+          image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
+          command:
+            - sh
+            - -c
+            - |
+              test -f /var/lib/postgresql/data/PG_VERSION || initdb -U postgres --auth-local=trust --auth-host=trust
+              # Arm the cross-pod hba entry at INIT time, not just at main-container
+              # start: initdb --auth-host=trust only covers 127.0.0.1/::1, so a
+              # fresh first boot would refuse the init Job's + kitchens' TCP
+              # connections until a reload lands. Written before postgres starts,
+              # it is read at boot — no reload race. Idempotent (grep-guarded).
+              grep -qE '^host[[:space:]]+all[[:space:]]+all[[:space:]]+0\.0\.0\.0/0' /var/lib/postgresql/data/pg_hba.conf || \
+                echo "host all all 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pg_hba.conf
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
       containers:
         - name: postgres
           image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
-          ports:
-            - containerPort: 5432
+          # Run `postgres` DIRECTLY (not the entrypoint). Start the real server,
+          # create the app database (idempotent), then `wait` on it so the
+          # container stays up. No gosu, no temp-server, no pg_ctl.
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              # A stale postmaster.pid from a dirty shutdown makes postgres refuse
+              # to start ("PID N exists but does not respond" — in a fresh
+              # container that PID belongs to an unrelated process). At container
+              # start the previous postgres is ALWAYS dead (new PID namespace),
+              # so any pid file present is stale by construction. This is what
+              # broke the 2026-12-10 crash loop: SIGKILL'd boot -> stale pid ->
+              # postgres never starts -> liveness kills -> repeat.
+              rm -f /var/lib/postgresql/data/postmaster.pid
+              postgres -D /var/lib/postgresql/data -c listen_addresses='*' &
+              PGPID=$!
+              until pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
+              psql -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='{{ .Values.cellar.database }}'" | grep -q 1 || \
+                psql -U postgres -c "CREATE DATABASE {{ .Values.cellar.database }};"
+              # Trust in-cluster TCP. `initdb --auth-host=trust` only covers
+              # 127.0.0.1/::1, so cross-pod connections (10.42.0.x) are refused
+              # ("no pg_hba.conf entry") — which wedges the init Job's
+              # wait-for-cellar and the kitchens' connections. The cellar is a
+              # ClusterIP Service (never exposed; only web sits behind the
+              # tunnel), so trusting all in-cluster hosts is safe for this $0
+              # stack. Idempotent: grep-guard so a persisted data dir isn't
+              # double-appended on every boot.
+              grep -qE '^host[[:space:]]+all[[:space:]]+all[[:space:]]+0\.0\.0\.0/0' /var/lib/postgresql/data/pg_hba.conf || \
+                echo "host all all 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pg_hba.conf
+              psql -U postgres -c "SELECT pg_reload_conf()" >/dev/null
+              # Forward SIGTERM/SIGINT to postgres for a CLEAN shutdown. Without
+              # this, k8s SIGKILLs `sh` and postgres dies mid-write -> dirty
+              # shutdown -> stale pid file + WAL replay on next boot (the
+              # 2026-12-10 crash loop). `wait` returns early when the trap
+              # fires, so loop until postgres has actually exited.
+              trap 'kill -TERM $PGPID 2>/dev/null' TERM INT
+              while kill -0 $PGPID 2>/dev/null; do wait $PGPID || true; done
           env:
-            # The OWNER role. taskflow_app is NOT created here — cellar.sql creates it.
-            - name: POSTGRES_USER
-              value: "postgres"
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef: { name: taskflow, key: CELLAR_ADMIN_PASSWORD }
-            - name: POSTGRES_DB
-              valueFrom:
-                secretKeyRef: { name: taskflow, key: CELLAR_DB }
+            - name: PGDATA
+              value: /var/lib/postgresql/data
+          ports:
+            - name: pg
+              containerPort: 5432
+          # Ready only once the app database exists and answers (local socket,
+          # trust). Gating on the DB (not just the server) so dependents that
+          # connect to `…/taskflow` never race a not-yet-created database.
           readinessProbe:
-            # The cellar is "ready" when psql can reach it. Kitchens gate on this.
             exec:
-              command: ["pg_isready", "-U", "postgres", "-d", "taskflow"]
+              command: ["sh", "-c", "psql -U postgres -d {{ .Values.cellar.database }} -c 'SELECT 1' >/dev/null 2>&1"]
             initialDelaySeconds: 5
             periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+          # If the server dies (or the setup loop wedges), restart the container.
+          # Generous grace (60s + 15x15s = 285s): a crash recovery on the box's
+          # slow disk ends with a full checkpoint (~93s measured 2026-12-10)
+          # during which pg_isready reports "rejecting connections" — an
+          # aggressive probe SIGKILLs mid-recovery, and recovery restarts from
+          # the same WAL point every time, so the loop never converges.
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 15
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
@@ -121,14 +231,15 @@ spec:
         #    dir on first boot). Without this guard db-push races the cellar and
         #    fails to connect -> BackoffLimitExceeded -> helm rolls back. This is
         #    the K8s replacement for compose's `depends_on: taskflow-cellar (healthy)`.
-        #    pg_isready needs no password (it only checks the server accepts
-        #    connections); the schema is created by db-push, so we don't check tables.
+        #    We wait for the DATABASE (not just the server): the cellar's main
+        #    container creates it during startup, and db-push needs it to exist.
+        #    trust auth => no password required for this check.
         - name: wait-for-cellar
           image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
           command:
             - sh
             - -c
-            - until pg_isready -U postgres -h taskflow-cellar >/dev/null 2>&1; do sleep 2; done
+            - until psql -U postgres -h taskflow-cellar -d {{ .Values.cellar.database }} -c 'SELECT 1' >/dev/null 2>&1; do sleep 2; done
         # 1) db-push: the ts image has drizzle-kit (compose reuses ./ts for this).
         #    Connects as the OWNER (postgres) — drizzle owns the schema (DDL).
         - name: db-push
