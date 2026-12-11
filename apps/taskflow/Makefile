@@ -34,7 +34,13 @@ NS           := taskflow
 CHART        := k8s/chart
 APP          := k8s/argocd/application.yaml
 CELLAR       := cellar.sql
-TAG          ?= latest
+# Default to the current commit's short SHA, NOT "latest". The vm-deploy path
+# pulls from ghcr with pullPolicy IfNotPresent (values.vm.yaml): a "latest" the
+# box already has cached is never re-pulled, so a bare `make vm-deploy` would
+# keep running a stale image. A per-commit tag is unique (IfNotPresent pulls it)
+# AND idempotent (re-deploying the same commit reuses the tag — no registry
+# garbage). Override with TAG=... for a custom tag.
+TAG          ?= $(shell git rev-parse --short HEAD)
 INGRESS_HOST ?= taskflow.local
 
 # The door (Auth0) — the web kitchen bakes these at BUILD time (NEXT_PUBLIC_*).
