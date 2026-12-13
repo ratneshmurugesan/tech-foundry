@@ -51,7 +51,7 @@ AUTH0_CLIENT_ID ?= $(shell sed -n 's/^NEXT_PUBLIC_AUTH0_CLIENT_ID=//p' web/.env.
 
 # The $0 VM (ADR-016's box) — the vm-deploy path.
 SSH_KEY  ?= $(HOME)/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
-BOX_HOST ?= ubuntu@ec2-54-242-233-117.compute-1.amazonaws.com
+BOX_HOST ?= ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
 BOX_REPO ?= ~/tech-foundry
 REGISTRY ?= ghcr.io/ratneshmurugesan
 # The box is x86_64; the Mac is arm64. vm-deploy builds for the BOX's arch

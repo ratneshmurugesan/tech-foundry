@@ -10,3 +10,13 @@ build/
 
 # Drizzle push journal (throwaway snapshots — src/db.ts is the source of truth)
 drizzle/
+
+# pnpm's local content-addressable store — ~162MB of dev noise, never needed in
+# the image. (Was silently shipping the whole build context at 152MB.)
+.pnpm-store/
+
+# Local env + OS cruft. `COPY . .` must NOT bake secrets or metadata into the
+# image: runtime env comes from compose (dev) / the k8s Secret (prod). Matches
+# the web kitchen's .dockerignore convention (.env* excluded).
+.env*
+.DS_Store
