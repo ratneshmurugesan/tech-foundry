@@ -48,10 +48,14 @@ export const paymentPlans = pgTable("payment_plans", {
 let client: Sql | undefined;
 let db: PostgresJsDatabase<any> | undefined;
 
-export async function initDb() {
+// `overrideClient` is a test seam (ADR-010: the golden matrix runs with zero services).
+// Production always calls initDb() with no argument and dials the real pool. The DB-backed
+// regression tests inject a fake client so they can assert WHICH connection getDb() resolves
+// to without a live Postgres. It changes no production behavior.
+export async function initDb(overrideClient?: Sql) {
     // taskflow_app (NOT postgres): a non-owner role, so Postgres RLS binds it (cellar.sql).
     const url = process.env.DATABASE_URL || "postgres://taskflow_app:postgres@postgres:5432/taskflow";
-    client = postgres(url)
+    client = overrideClient ?? postgres(url)
     db = drizzle(client)
     console.log("TypeScript DB connected")
 }
@@ -87,5 +91,9 @@ export function makeRequestDb(conn: any): PostgresJsDatabase<any> {
 
 export function getDb(): PostgresJsDatabase<any> {
     if (!db) throw new Error("Database not initialized. Call initDb() first.")
-    return requestDb.getStore() ?? db;
+    // The door enters a per-request holder (see identity.ts) carrying the DEDICATED,
+    // stamped connection. Fall back to the shared pool only when no request context
+    // exists (startup, DB-free tests). NEVER let a request query run on the unstamped
+    // pool: RLS would read app.current_user_id = NULL and hide every row.
+    return requestDb.getStore()?.db ?? db;
 }

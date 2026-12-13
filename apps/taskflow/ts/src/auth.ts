@@ -19,6 +19,17 @@ export async function doorHook(request: FastifyRequest, reply: FastifyReply) {
     const tenant = process.env.AUTH0_DOMAIN;
     const isPublic = PUBLIC_PATHS.has(request.url.split("?")[0]);
 
+    // Enter the per-request holder SYNCHRONOUSLY, before any await. enterWith() must run
+    // in the hook runner's async context to reach the authorizer and the route handler;
+    // called after an await it mutates a child continuation the runner never resumes, so
+    // the store would vanish and getDb() would fall back to the UNSTAMPED shared pool —
+    // RLS then read app.current_user_id = NULL, hid every row, and every gated read 403'd
+    // (the 2026-12-12 bug; see identity.ts). The holder is filled below once the
+    // dedicated connection is reserved and stamped.
+    if (isDbInitialized()) {
+        requestDb.enterWith({ db: undefined });
+    }
+
     // Resolve the ONE identity the cellar stamps: doorless (no tenant) or a public path
     // (the webhook) => DOORLESS; otherwise the badge's sub. Postgres RLS binds to this value.
     let identity: string;
@@ -70,7 +81,13 @@ export async function doorHook(request: FastifyRequest, reply: FastifyReply) {
         const client = getClient();
         const conn = await client.reserve();
         await conn.unsafe("SELECT set_config('app.current_user_id', $1, false)", [identity]);
-        requestDb.enterWith(makeRequestDb(conn));
+        // Fill the holder entered synchronously at the top of this hook. NOT a second
+        // enterWith: after the awaits above we are in a child continuation the hook
+        // runner never resumes, so a fresh enterWith would not reach the queries. The
+        // holder is a shared object reference, so mutating it is visible to every
+        // downstream getDb() in this request.
+        const holder = requestDb.getStore();
+        if (holder) holder.db = makeRequestDb(conn);
         (request as any).rlsConn = conn; // released in the onResponse hook (server.ts)
     }
 }
