@@ -141,7 +141,7 @@ flowchart LR
 
 ---
 
-## 5. What's built vs. what's next (honest state, 2026-11-26)
+## 5. What's built vs. what's next (honest state, 2026-12-13)
 
 | Capability | State |
 |---|---|
@@ -168,7 +168,8 @@ flowchart LR
 | **Cellar RLS** (per-request identity stamp + non-owner `taskflow_app` role + five row-level policies; the cellar enforces "see only your own") | ✅ **shipped day-22** (ADR-017 — the door stamps the badge, the session carries it via `set_config`, RLS binds the non-owner role; `__doorless__` sentinel for dev/webhook/bootstrap; `ON_ERROR_STOP on` so a half-locked cellar never boots) |
 | **K3s/Helm** (Make it Right — the k3d loop) | ✅ **shipped day-23** (no new ADR — the chart/Makefile choices are documented in `k8s/README.md`: one `make k3d-up` brings up the cluster, `helm upgrade --install` renders the umbrella chart, all 4 workloads `Running`; the cellar PVC + `ON_ERROR_STOP` init survive the move) |
 | **GitOps hand-off** (ArgoCD watching the repo) | ✅ **shipped day-23, proven 2026-12-01** (ArgoCD v3.6.3 installed via `install.yaml` — the helm chart repo is 404; push→sync proven: `git push` → ArgoCD detects → annotation lands on the live Deployment; revert→selfHeal proven: revert push → annotation removed from the cluster) |
-| **K3s on the $0 VM** (vm-deploy — the real cluster) | ⏳ **ahead** — the k3d loop + GitOps hand-off are done (day-23); next is the real deploy: `make vm-deploy` (k3s on the box, pulls from ghcr, `values.vm.yaml`) — the roadmap's Deepening 2 target |
+| **K3s on the $0 VM** (vm-deploy — the real cluster) | ✅ **shipped day-24** (the $0-VM box runs the full stack 4/4 — cellar + both kitchens + web — behind a Traefik ingress on `taskflow-k8s.ratnesh-foundry.space`, pulling the *private* ghcr images cross-built for amd64; the box's kubectl doesn't know `--from-file` so the `ghcr-pull` secret is applied via `kubectl apply`; the cellar runs `postgres` directly with `appArmorProfile: Unconfined` because the official entrypoint is unusable under k3s AppArmor by either privilege path; the TS kitchen's RLS-stamp bug — an `enterWith` after an await that never reached the route handler — fixed on that live cellar. Deepening 2 is complete; next is Deepening 3: Distributed) |
+| **Service split** (Identity service, SaaS service — the first Deepening 3 move) | ⏳ **ahead** — Deepening 2 (infra) is complete (day-24). Next is Deepening 3: Distributed — the first move is the *service boundary*: split the monolith into an Identity service (the door + user/role) and a SaaS service (workspaces/projects/issues). Bounded contexts; the first real network hop between the two domains. |
 
 ---
 
