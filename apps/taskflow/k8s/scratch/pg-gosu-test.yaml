@@ -1,0 +1,50 @@
+# Throwaway diagnostic pod (v2): proves the fix for the gosu hang.
+#  - main container runs AS postgres (uid 999) -> entrypoint SKIPS gosu
+#  - a root initContainer chowns the data dir to 999:999 first, so initdb
+#    (running as 999) is the OWNER and can chmod it (fixes the
+#    "Operation not permitted" from v1, which used fsGroup -> root:999).
+# If this becomes Ready, apply the same pattern to the cellar StatefulSet.
+# Delete after: kubectl -n taskflow delete pod pg-gosu-test
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pg-gosu-test
+  namespace: taskflow
+spec:
+  restartPolicy: Never
+  initContainers:
+    - name: chown-data
+      image: postgres:15
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+      command: ["sh", "-c", "chown -R 999:999 /var/lib/postgresql/data"]
+      volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql/data
+  containers:
+    - name: pg
+      image: postgres:15
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+      env:
+        - name: POSTGRES_USER
+          value: postgres
+        - name: POSTGRES_DB
+          value: taskflow
+        - name: POSTGRES_PASSWORD
+          value: taskflow
+      ports:
+        - containerPort: 5432
+      volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql/data
+      readinessProbe:
+        exec:
+          command: ["pg_isready", "-U", "postgres", "-d", "taskflow"]
+        initialDelaySeconds: 5
+        periodSeconds: 5
+  volumes:
+    - name: data
+      emptyDir: {}
