@@ -1,0 +1,1403 @@
+cd /Users/ratneshmurugesan/Tech/vault/repos/tech-foundry/apps/taskflow
+KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+
+echo "=== 1. chart sync check (mac vs box) ==="
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "$BOX" \
+  'cd ~/tech-foundry/apps/taskflow && find k8s/chart -type f | sort | xargs md5sum' > /tmp/box-chart.md5
+find k8s/chart -type f | sort | xargs md5sum > /tmp/mac-chart.md5
+if diff -q /tmp/box-chart.md5 /tmp/mac-chart.md5 >/dev/null; then
+  echo "chart identical — no sync needed"
+else
+  echo "chart DIFFERS — syncing mac -> box"
+  diff /tmp/box-chart.md5 /tmp/mac-chart.md5 | head -10
+  scp -i "$KEY" -o StrictHostKeyChecking=accept-new -r k8s/chart cellar.sql "$BOX":~/tech-foundry/apps/taskflow/
+  echo "synced"
+fi
+
+echo ""
+echo "=== 2. write deploy script ==="
+cat > /tmp/k8s-redeploy.sh <<'EOF'
+set -e
+cd ~/tech-foundry/apps/taskflow
+
+echo "=== [1/5] delete broken namespace (fresh PVC + clears failed release) ==="
+kubectl delete namespace taskflow --wait=true --timeout=300s 2>&1 | tail -2
+
+
+echo "=== [2/5] recreate namespace + ghcr-pull secret (from box docker config) ==="
+kubectl create namespace taskflow
+python3 - <<'PYEOF' > /tmp/ghcr-pull-secret.yaml
+import json, base64
+cfg = json.load(open('/home/ubuntu/.docker/config.json'))
+auth = cfg['auths']['ghcr.io']['auth']
+dcj = base64.b64encode(json.dumps({'auths': {'ghcr.io': {'auth': auth}}}).encode()).decode()
+print(f"apiVersion: v1\nkind: Secret\nmetadata:\n  name: ghcr-pull\n  namespace: taskflow\ntype: kubernetes.io/dockerconfigjson\ndata:\n  .dockerconfigjson: {dcj}")
+PYEOF
+kubectl apply -f /tmp/ghcr-pull-secret.yaml && rm -f /tmp/ghcr-pull-secret.yaml
+
+echo "=== [3/5] helm upgrade --install ==="
+helm upgrade --install taskflow k8s/chart -n taskflow \
+  -f k8s/chart/values.vm.yaml \
+  --set-file cellarSql=cellar.sql \
+  --set images.py.repository=ghcr.io/ratneshmurugesan/taskflow-py \
+  --set images.ts.repository=ghcr.io/ratneshmurugesan/taskflow-ts \
+  --set images.web.repository=ghcr.io/ratneshmurugesan/taskflow-web \
+  --set images.py.tag=latest \
+  --set images.ts.tag=latest \
+  --set images.web.tag=latest \
+  --set ingress.host=taskflow-k8s.ratnesh-foundry.space 2>&1 | tail -4
+
+echo "=== [4/5] wait for rollout (cellar -> kitchens -> web) ==="
+kubectl -n taskflow rollout status statefulset/taskflow-cellar --timeout=300s
+kubectl -n taskflow rollout status deploy/taskflow-py --timeout=240s
+kubectl -n taskflow rollout status deploy/taskflow-ts --timeout=240s
+kubectl -n taskflow rollout status deploy/taskflow-web --timeout=240s
+
+echo "=== [5/5] final state ==="
+kubectl -n taskflow get pods -o wide
+kubectl -n taskflow get svc,ingress
+echo ""
+echo "=== street check (local, via traefik :80) ==="
+curl -s -o /dev/null -w 'local /workspaces -> HTTP %{http_code}\n' \
+  -H 'Host: taskflow-k8s.ratnesh-foundry.space' http://localhost:80/workspaces
+echo "=== DONE ==="
+EOF
+scp -i "$KEY" -o StrictHostKeyChecking=accept-new /tmp/k8s-redeploy.sh "$BOX":/tmp/k8s-redeploy.sh
+echo "script shipped — running (this takes a few min: image pulls + rollout)..."
+echo ""
+
+echo "=== 3. run deploy ==="
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "$BOX" 'bash /tmp/k8s-redeploy.sh' 2>&1 | grep -vE "^\s*$"
+
+=== 1. chart sync check (mac vs box) ===
+chart identical — no sync needed
+
+=== 2. write deploy script ===
+k8s-redeploy.sh                                                                                   100% 2055     6.9KB/s   00:00    
+script shipped — running (this takes a few min: image pulls + rollout)...
+
+=== 3. run deploy ===
+=== [1/5] delete broken namespace (fresh PVC + clears failed release) ===
+namespace "taskflow" deleted
+=== [2/5] recreate namespace + ghcr-pull secret (from box docker config) ===
+namespace/taskflow created
+secret/ghcr-pull created
+=== [3/5] helm upgrade --install ===
+Error: failed post-install: 1 error occurred:
+        * timed out waiting for the condition
+=== [4/5] wait for rollout (cellar -> kitchens -> web) ===
+partitioned roll out complete: 1 new pods have been updated...
+Waiting for deployment "taskflow-py" rollout to finish: 0 of 1 updated replicas are available...
+
+tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "$BOX" '
+echo "=== all pods ==="
+kubectl -n taskflow get pods -o wide
+echo ""
+echo "=== py pod: container + init states ==="
+PYPOD=$(kubectl -n taskflow get pods -l app.kubernetes.io/name=taskflow-py -o jsonpath="{.items[0].metadata.name}" 2>/dev/null)
+[ -z "$PYPOD" ] && PYPOD=$(kubectl -n taskflow get pods | grep -E "taskflow-py" | awk "{print \$1}" | head -1)
+echo "py pod: $PYPOD"
+kubectl -n taskflow get pod "$PYPOD" -o jsonpath="{range .status.containerStatuses[*]}container={.name} ready={.ready} restarts={.restartCount} state={.state}{\"---\"}{end}" 2>/dev/null; echo
+kubectl -n taskflow get pod "$PYPOD" -o jsonpath="{range .status.initContainerStatuses[*]}init={.name} ready={.ready} state={.state}{\"---\"}{end}" 2>/dev/null; echo
+echo ""
+echo "=== py recent logs (main) ==="
+kubectl -n taskflow logs "$PYPOD" --tail=15 2>&1 | tail -15
+echo ""
+echo "=== cellar pod health: logs tail + psql probe ==="
+kubectl -n taskflow logs taskflow-cellar-0 --tail=8 2>&1 | tail -8
+' 2>&1 | grep -vE "^\s*$"
+=== all pods ===
+NAME                            READY   STATUS     RESTARTS   AGE    IP            NODE              NOMINATED NODE   READINESS GATES
+taskflow-cellar-0               1/1     Running    0          8m1s   10.42.0.104   ip-172-31-27-58   <none>           <none>
+taskflow-cellar-init-j9cj7      0/1     Init:0/2   0          8m1s   10.42.0.102   ip-172-31-27-58   <none>           <none>
+taskflow-py-5cf488d5b9-dlf67    0/1     Init:0/1   0          8m1s   10.42.0.100   ip-172-31-27-58   <none>           <none>
+taskflow-ts-6d44758554-pjrcn    0/1     Init:0/1   0          8m1s   10.42.0.99    ip-172-31-27-58   <none>           <none>
+taskflow-web-858fbbbfd5-qhp6r   0/1     Init:0/1   0          8m1s   10.42.0.101   ip-172-31-27-58   <none>           <none>
+=== py pod: container + init states ===
+py pod: taskflow-py-5cf488d5b9-dlf67
+container=py ready=false restarts=0 state={"waiting":{"reason":"PodInitializing"}}---
+init=wait-for-cellar ready=false state={"running":{"startedAt":"2026-12-10T16:57:19Z"}}---
+=== py recent logs (main) ===
+Defaulted container "py" out of: py, wait-for-cellar (init)
+Error from server (BadRequest): container "py" in pod "taskflow-py-5cf488d5b9-dlf67" is waiting to start: PodInitializing
+=== cellar pod health: logs tail + psql probe ===
+2026-12-10 17:05:13.651 UTC [1465] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:05:14.715 UTC [1466] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:05:15.684 UTC [1467] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:05:15.712 UTC [1468] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:05:16.768 UTC [1477] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:05:17.755 UTC [1478] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:05:17.801 UTC [1479] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:05:18.829 UTC [1480] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+➜  tech-foundry git:(dev) ✗ 
+
+ tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "$BOX" '
+echo "=== cellar pod: restarts + container state ==="
+kubectl -n taskflow get pod taskflow-cellar-0 -o jsonpath="{range .status.containerStatuses[*]}c={.name} ready={.ready} restarts={.restartCount} state={.state}{\"|\"}{end}" 2>/dev/null; echo
+echo ""
+echo "=== ACTUAL pg_hba.conf (non-comment lines) in the live pod ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- sh -c "grep -vE \"^#|^$\" /var/lib/postgresql/data/pg_hba.conf" 2>&1
+echo ""
+echo "=== is postgres actually running? (process list) ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- sh -c "ps -o pid,ppid,cmd 2>/dev/null | grep -i postgres | grep -v grep" 2>&1
+echo ""
+echo "=== postgres container startup logs (the sh script output) ==="
+kubectl -n taskflow logs taskflow-cellar-0 -c postgres --tail=25 2>&1 | tail -25
+echo ""
+echo "=== does a cross-pod TCP conn work from the init job pod right now? ==="
+JOBPOD=$(kubectl -n taskflow get pods -l job-name=taskflow-cellar-init -o jsonpath="{.items[0].metadata.name}" 2>/dev/null)
+echo "job pod: $JOBPOD"
+kubectl -n taskflow exec "$JOBPOD" -c wait-for-cellar -- sh -c "psql -U postgres -h taskflow-cellar -d taskflow -tAc \"SELECT 1\" 2>&1" 2>&1 | head -3
+' 2>&1 | grep -vE "^\s*$"
+=== cellar pod: restarts + container state ===
+c=postgres ready=true restarts=0 state={"running":{"startedAt":"2026-12-10T16:57:25Z"}}|
+=== ACTUAL pg_hba.conf (non-comment lines) in the live pod ===
+local   all             all                                     trust
+host    all             all             127.0.0.1/32            trust
+host    all             all             ::1/128                 trust
+local   replication     all                                     trust
+host    replication     all             127.0.0.1/32            trust
+host    replication     all             ::1/128                 trust
+host all all 0.0.0.0/0 trust
+=== is postgres actually running? (process list) ===
+      9       1 postgres -D /var/lib/postgresql/data -c listen_addresses=*
+     12       9 postgres: checkpointer 
+     13       9 postgres: background writer 
+     15       9 postgres: walwriter 
+     16       9 postgres: autovacuum launcher 
+     17       9 postgres: logical replication launcher 
+=== postgres container startup logs (the sh script output) ===
+2026-12-10 17:13:19.435 UTC [3189] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:13:20.295 UTC [3190] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:20.461 UTC [3191] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:21.482 UTC [3200] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:13:22.348 UTC [3201] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:22.500 UTC [3202] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:23.524 UTC [3210] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:13:24.390 UTC [3211] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:24.540 UTC [3212] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:25.565 UTC [3213] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:13:25.987 UTC [16] WARNING:  autovacuum worker took too long to start; canceled
+2026-12-10 17:13:26.431 UTC [3222] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:26.580 UTC [3223] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:27.608 UTC [3224] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:13:28.474 UTC [3225] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:28.620 UTC [3226] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:29.650 UTC [3227] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:13:30.512 UTC [3228] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:30.667 UTC [3229] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:31.691 UTC [3238] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:13:32.574 UTC [3239] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:32.709 UTC [3240] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:33.735 UTC [3241] FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+2026-12-10 17:13:34.632 UTC [3242] FATAL:  no pg_hba.conf entry for host "10.42.0.99", user "taskflow_app", database "taskflow", no encryption
+2026-12-10 17:13:34.767 UTC [3243] FATAL:  no pg_hba.conf entry for host "10.42.0.100", user "taskflow_app", database "taskflow", no encryption
+=== does a cross-pod TCP conn work from the init job pod right now? ===
+job pod: taskflow-cellar-init-j9cj7
+psql: error: connection to server at "taskflow-cellar" (10.43.67.46), port 5432 failed: FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+command terminated with exit code 2
+➜  tech-foundry git:(dev) ✗ 
+
+tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "$BOX" '
+echo "=== 1. rules the postmaster has ACTUALLY loaded (BEFORE reload) ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- psql -U postgres -c "SELECT line_number, type, database, user_name, address, auth_method, error FROM pg_hba_file_rules ORDER BY line_number" 2>&1
+echo ""
+echo "=== 2. force a reload ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- psql -U postgres -tAc "SELECT pg_reload_conf()" 2>&1
+sleep 2
+echo ""
+echo "=== 3. rules AFTER reload ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- psql -U postgres -c "SELECT line_number, type, database, user_name, address, auth_method, error FROM pg_hba_file_rules ORDER BY line_number" 2>&1
+echo ""
+echo "=== 4. cross-pod TCP test from the init job pod (after reload) ==="
+JOBPOD=$(kubectl -n taskflow get pods -l job-name=taskflow-cellar-init -o jsonpath="{.items[0].metadata.name}" 2>/dev/null)
+kubectl -n taskflow exec "$JOBPOD" -c wait-for-cellar -- psql -U postgres -h taskflow-cellar -d taskflow -tAc "SELECT 1" 2>&1 | head -3
+' 2>&1 | grep -vE "^\s*$"
+=== 1. rules the postmaster has ACTUALLY loaded (BEFORE reload) ===
+ line_number | type  |   database    | user_name |  address  | auth_method | error 
+-------------+-------+---------------+-----------+-----------+-------------+-------
+          89 | local | {all}         | {all}     |           | trust       | 
+          91 | host  | {all}         | {all}     | 127.0.0.1 | trust       | 
+          93 | host  | {all}         | {all}     | ::1       | trust       | 
+          96 | local | {replication} | {all}     |           | trust       | 
+          97 | host  | {replication} | {all}     | 127.0.0.1 | trust       | 
+          98 | host  | {replication} | {all}     | ::1       | trust       | 
+          99 | host  | {all}         | {all}     | 0.0.0.0   | trust       | 
+(7 rows)
+=== 2. force a reload ===
+WARNING:  failed to send signal to postmaster: Permission denied
+f
+=== 3. rules AFTER reload ===
+ line_number | type  |   database    | user_name |  address  | auth_method | error 
+-------------+-------+---------------+-----------+-----------+-------------+-------
+          89 | local | {all}         | {all}     |           | trust       | 
+          91 | host  | {all}         | {all}     | 127.0.0.1 | trust       | 
+          93 | host  | {all}         | {all}     | ::1       | trust       | 
+          96 | local | {replication} | {all}     |           | trust       | 
+          97 | host  | {replication} | {all}     | 127.0.0.1 | trust       | 
+          98 | host  | {replication} | {all}     | ::1       | trust       | 
+          99 | host  | {all}         | {all}     | 0.0.0.0   | trust       | 
+(7 rows)
+=== 4. cross-pod TCP test from the init job pod (after reload) ===
+psql: error: connection to server at "taskflow-cellar" (10.43.67.46), port 5432 failed: FATAL:  no pg_hba.conf entry for host "10.42.0.102", user "postgres", database "taskflow", no encryption
+command terminated with exit code 2
+➜  tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "$BOX" '
+set -e
+echo "=== restart cellar pod (postgres re-reads pg_hba WITH the entry at startup) ==="
+kubectl -n taskflow delete pod taskflow-cellar-0 --wait=true --timeout=120s
+echo ""
+echo "=== wait for cellar Ready ==="
+kubectl -n taskflow rollout status statefulset/taskflow-cellar --timeout=180s
+echo ""
+echo "=== confirm cross-pod TCP now works (from init job pod) ==="
+JOBPOD=$(kubectl -n taskflow get pods -l job-name=taskflow-cellar-init -o jsonpath="{.items[0].metadata.name}" 2>/dev/null || true)
+if [ -n "$JOBPOD" ]; then
+  kubectl -n taskflow exec "$JOBPOD" -c wait-for-cellar -- psql -U postgres -h taskflow-cellar -d taskflow -tAc "SELECT 1" 2>&1 | head -2
+else
+  echo "(init job pod gone — already completed or ttl-expired)"
+fi
+echo ""
+echo "=== all pods after cellar restart ==="
+kubectl -n taskflow get pods
+' 2>&1 | grep -vE "^\s*$"
+=== restart cellar pod (postgres re-reads pg_hba WITH the entry at startup) ===
+pod "taskflow-cellar-0" deleted from taskflow namespace
+=== wait for cellar Ready ===
+Waiting for 1 pods to be ready...
+
+ tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "$BOX" '
+echo "=== cellar pod state (loop check) ==="
+kubectl -n taskflow get pod taskflow-cellar-0
+kubectl -n taskflow get pod taskflow-cellar-0 -o jsonpath="{range .status.containerStatuses[*]}c={.name} ready={.ready} restarts={.restartCount} started={.state.running.startedAt}{\"|\"}{end}" 2>/dev/null; echo
+echo ""
+echo "=== has recovery ever completed? (ready-to-accept line) ==="
+kubectl -n taskflow logs taskflow-cellar-0 -c postgres 2>&1 | grep -E "ready to accept|database system is ready|completed recovery|checkpoint complete" | tail -5
+echo ""
+echo "=== WAL backlog size (how much to replay) ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- sh -c "du -sh /var/lib/postgresql/data/pg_wal 2>/dev/null; ls /var/lib/postgresql/data/pg_wal 2>/dev/null | wc -l" 2>&1
+echo ""
+echo "=== hba entry still persisted? ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- sh -c "grep -c \"0.0.0.0/0\" /var/lib/postgresql/data/pg_hba.conf" 2>&1
+' 2>&1 | grep -vE "^\s*$"
+=== cellar pod state (loop check) ===
+NAME                READY   STATUS    RESTARTS          AGE
+taskflow-cellar-0   0/1     Running   102 (8m28s ago)   11h
+c=postgres ready=false restarts=102 started=2026-12-11T04:44:07Z|
+=== has recovery ever completed? (ready-to-accept line) ===
+=== WAL backlog size (how much to replay) ===
+17M     /var/lib/postgresql/data/pg_wal
+2
+=== hba entry still persisted? ===
+1
+➜  tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new "$BOX" '
+echo "=== current container run: postmaster startup + recovery messages (probe FATALs filtered out) ==="
+kubectl -n taskflow logs taskflow-cellar-0 -c postgres 2>&1 | grep -vE "in recovery mode|rejecting connections" | head -50
+echo ""
+echo "=== any ERROR / PANIC / FATAL that is NOT a probe? ==="
+kubectl -n taskflow logs taskflow-cellar-0 -c postgres 2>&1 | grep -E "ERROR|PANIC|could not|permission denied|No space|I/O error|cannot|denied" | grep -v "in recovery mode" | head -20
+echo ""
+echo "=== data dir writability + ownership (recovery must write here) ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- sh -c "ls -ld /var/lib/postgresql/data /var/lib/postgresql/data/pg_wal; id; touch /var/lib/postgresql/data/.wtest 2>&1 && echo WRITE_OK && rm -f /var/lib/postgresql/data/.wtest || echo WRITE_FAIL" 2>&1
+' 2>&1 | grep -vE "^\s*$"
+=== current container run: postmaster startup + recovery messages (probe FATALs filtered out) ===
+2026-12-11 04:48:45.874 UTC [8] LOG:  starting PostgreSQL 15.20 (Debian 15.20-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+2026-12-11 04:48:45.875 UTC [8] LOG:  listening on IPv4 address "0.0.0.0", port 5432
+2026-12-11 04:48:45.875 UTC [8] LOG:  listening on IPv6 address "::", port 5432
+2026-12-11 04:48:45.882 UTC [8] LOG:  listening on Unix socket "/var/run/postgresql/.s.PGSQL.5432"
+2026-12-11 04:48:45.893 UTC [13] LOG:  database system was interrupted while in recovery at 2026-12-11 04:44:07 UTC
+2026-12-11 04:48:45.893 UTC [13] HINT:  This probably means that some data is corrupted and you will have to use the last backup for recovery.
+2026-12-11 04:48:45.912 UTC [13] LOG:  database system was not properly shut down; automatic recovery in progress
+2026-12-11 04:48:45.916 UTC [13] LOG:  redo starts at 0/1950258
+2026-12-11 04:48:45.916 UTC [13] LOG:  invalid record length at 0/1950340: wanted 24, got 0
+2026-12-11 04:48:45.916 UTC [13] LOG:  redo done at 0/1950308 system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+2026-12-11 04:48:46.896 UTC [15] FATAL:  the database system is starting up
+2026-12-11 04:48:47.938 UTC [18] FATAL:  the database system is starting up
+2026-12-11 04:48:49.012 UTC [21] FATAL:  the database system is starting up
+2026-12-11 04:48:50.069 UTC [24] FATAL:  the database system is starting up
+2026-12-11 04:48:50.999 UTC [34] FATAL:  the database system is starting up
+2026-12-11 04:48:51.120 UTC [36] FATAL:  the database system is starting up
+2026-12-11 04:48:52.160 UTC [39] FATAL:  the database system is starting up
+2026-12-11 04:48:53.198 UTC [42] FATAL:  the database system is starting up
+2026-12-11 04:48:54.237 UTC [45] FATAL:  the database system is starting up
+2026-12-11 04:48:55.279 UTC [48] FATAL:  the database system is starting up
+2026-12-11 04:48:55.966 UTC [57] FATAL:  the database system is starting up
+2026-12-11 04:48:56.317 UTC [59] FATAL:  the database system is starting up
+2026-12-11 04:48:57.359 UTC [62] FATAL:  the database system is starting up
+2026-12-11 04:48:58.406 UTC [65] FATAL:  the database system is starting up
+2026-12-11 04:48:59.466 UTC [68] FATAL:  the database system is starting up
+2026-12-11 04:49:00.520 UTC [71] FATAL:  the database system is starting up
+2026-12-11 04:49:00.986 UTC [81] FATAL:  the database system is starting up
+2026-12-11 04:49:01.729 UTC [83] FATAL:  the database system is starting up
+2026-12-11 04:49:02.789 UTC [86] FATAL:  the database system is starting up
+2026-12-11 04:49:03.867 UTC [89] FATAL:  the database system is starting up
+2026-12-11 04:49:04.913 UTC [92] FATAL:  the database system is starting up
+2026-12-11 04:49:05.987 UTC [102] FATAL:  the database system is starting up
+2026-12-11 04:49:06.008 UTC [104] FATAL:  the database system is starting up
+2026-12-11 04:49:07.033 UTC [106] FATAL:  the database system is starting up
+2026-12-11 04:49:08.079 UTC [109] FATAL:  the database system is starting up
+2026-12-11 04:49:09.121 UTC [112] FATAL:  the database system is starting up
+2026-12-11 04:49:10.166 UTC [115] FATAL:  the database system is starting up
+2026-12-11 04:49:10.965 UTC [123] FATAL:  the database system is starting up
+2026-12-11 04:49:11.218 UTC [125] FATAL:  the database system is starting up
+2026-12-11 04:49:12.259 UTC [128] FATAL:  the database system is starting up
+2026-12-11 04:49:13.296 UTC [131] FATAL:  the database system is starting up
+2026-12-11 04:49:14.348 UTC [134] FATAL:  the database system is starting up
+2026-12-11 04:49:15.389 UTC [137] FATAL:  the database system is starting up
+2026-12-11 04:49:15.964 UTC [147] FATAL:  the database system is starting up
+2026-12-11 04:49:16.431 UTC [149] FATAL:  the database system is starting up
+2026-12-11 04:49:17.479 UTC [152] FATAL:  the database system is starting up
+2026-12-11 04:49:18.517 UTC [155] FATAL:  the database system is starting up
+2026-12-11 04:49:19.558 UTC [158] FATAL:  the database system is starting up
+2026-12-11 04:49:20.604 UTC [161] FATAL:  the database system is starting up
+2026-12-11 04:49:21.003 UTC [169] FATAL:  the database system is starting up
+=== any ERROR / PANIC / FATAL that is NOT a probe? ===
+2026-12-11 04:49:45.838 UTC [13] FATAL:  could not signal for checkpoint: Permission denied
+=== data dir writability + ownership (recovery must write here) ===
+drwx------ 19 postgres postgres 4096 Dec 11 04:48 /var/lib/postgresql/data
+drwx------  3 postgres postgres 4096 Dec 10 16:57 /var/lib/postgresql/data/pg_wal
+uid=999(postgres) gid=999(postgres) groups=999(postgres),101(ssl-cert)
+WRITE_OK
+➜  tech-foundry git:(dev) ✗ >....                                                                                                   
+    imagePullPolicy: IfNotPresent
+    command: ["sh","-c","sleep 3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: tf-sigtest-unconfined
+  namespace: taskflow
+spec:
+$IPS1
+$IPS2
+  securityContext:
+    runAsUser: 999
+    runAsGroup: 999
+    appArmorProfile:
+      type: Unconfined
+  containers:
+  - name: t
+    image: $IMG
+    imagePullPolicy: IfNotPresent
+    command: ["sh","-c","sleep 3600"]
+EOF
+kubectl apply -f /tmp/tf-sigtest.yaml
+kubectl -n taskflow wait --for=condition=Ready pod/tf-sigtest-confined pod/tf-sigtest-unconfined --timeout=90s
+for P in tf-sigtest-confined tf-sigtest-unconfined; do
+  echo "=== $P: basic signal test ==="
+  kubectl -n taskflow exec $P -- sh -c "sleep 30 & Q=\$!; kill -TERM \$Q 2>&1; echo kill_exit=\$?" || true
+done
+cat > /tmp/sigtest.sh <<SCRIPT
+cd /tmp && rm -rf pgdata
+initdb -U postgres --auth-local=trust --auth-host=trust -D /tmp/pgdata >/tmp/initdb.log 2>&1 || { echo INITDB_FAIL; tail -5 /tmp/initdb.log; exit 1; }
+postgres -D /tmp/pgdata -c listen_addresses=127.0.0.1 -k /tmp >/tmp/pglog 2>&1 &
+sleep 6
+printf "reload: "; psql -U postgres -h 127.0.0.1 -tAc "select pg_reload_conf()" 2>&1
+printf "switchwal: "; psql -U postgres -h 127.0.0.1 -tAc "select pg_switch_wal()" 2>&1
+echo "--- pglog signal/permission lines ---"
+grep -iE "signal|permission" /tmp/pglog | head -5
+echo "(sigtest done)"
+SCRIPT
+for P in tf-sigtest-unconfined tf-sigtest-confined; do
+  echo "=== $P: full postgres signal test ==="
+  kubectl -n taskflow exec -i $P -- sh < /tmp/sigtest.sh || true
+done
+' 2>&1 | grep -vE "^\s*$"
+cellar image: postgres:15
+cellar apparmor profile: cri-containerd.apparmor.d//&unconfined (enforce)
+pod/tf-sigtest-confined created
+pod/tf-sigtest-unconfined created
+pod/tf-sigtest-confined condition met
+pod/tf-sigtest-unconfined condition met
+=== tf-sigtest-confined: basic signal test ===
+sh: 1: kill: Permission denied
+kill_exit=1
+=== tf-sigtest-unconfined: basic signal test ===
+kill_exit=0
+=== tf-sigtest-unconfined: full postgres signal test ===
+reload: t
+switchwal: 0/151A8A8
+--- pglog signal/permission lines ---
+(sigtest done)
+=== tf-sigtest-confined: full postgres signal test ===
+reload: WARNING:  failed to send signal to postmaster: Permission denied
+f
+switchwal: 0/151A8A8
+--- pglog signal/permission lines ---
+2026-12-11 06:32:11.889 UTC [44] WARNING:  failed to send signal to postmaster: Permission denied
+(sigtest done)
+➜  tech-foundry git:(dev) ✗  git status --short && echo "---branch---" && git branch --show-current && echo "---diff stat---" && git diff --stat
+ M apps/taskflow/Makefile
+ M apps/taskflow/k8s/chart/templates/cellar.yaml
+?? apps/taskflow/k8s/scratch/
+---branch---
+dev
+---diff stat---
+ apps/taskflow/Makefile                        |  10 ++++--
+ apps/taskflow/k8s/chart/templates/cellar.yaml | 143 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++---------
+ 2 files changed, 134 insertions(+), 19 deletions(-)
+➜  tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 "$BOX" '
+echo "=== current image tags on the box ==="
+for W in deploy/taskflow-py deploy/taskflow-ts deploy/taskflow-web; do
+  printf "%s: " "$W"; kubectl -n taskflow get $W -o jsonpath="{.spec.template.spec.containers[0].image}" 2>/dev/null; echo
+done
+printf "cellar: "; kubectl -n taskflow get statefulset/taskflow-cellar -o jsonpath="{.spec.template.spec.containers[0].image}"; echo 
+echo "=== box repo state ==="
+cd ~/tech-foundry && git log --oneline -1 && git status --short | head -5
+' 2>&1 | grep -vE "^\s*$"
+=== current image tags on the box ===
+deploy/taskflow-py: ghcr.io/ratneshmurugesan/taskflow-py:latest
+deploy/taskflow-ts: ghcr.io/ratneshmurugesan/taskflow-ts:latest
+deploy/taskflow-web: ghcr.io/ratneshmurugesan/taskflow-web:latest
+cellar: postgres:15
+=== box repo state ===
+a0b4092 fix(deploy): correct imagePullSecrets nesting + cellar-init boot race
+ M apps/taskflow/k8s/chart/templates/cellar.yaml
+?? apps/taskflow/cellar.yaml
+?? apps/taskflow/chart/
+➜  tech-foundry git:(dev) ✗  git log --oneline -2 && echo "---HEAD cellar.md5---" && git show HEAD:apps/taskflow/k8s/chart/templates/cellar.yaml | md5 && echo "---working cellar.md5---" && md5 apps/taskflow/k8s/chart/templates/cellar.yaml && echo "---Makefile diff---" && git diff apps/taskflow/Makefile
+a0b4092 (HEAD -> dev, origin/dev) fix(deploy): correct imagePullSecrets nesting + cellar-init boot race
+1ace4e4 feat(deploy): vm-deploy pulls private ghcr images via the ghcr-pull secret
+---HEAD cellar.md5---
+7fe11b61e56faa79547a076c721b7670
+---working cellar.md5---
+MD5 (apps/taskflow/k8s/chart/templates/cellar.yaml) = 7f200b27dbb98b332703feb460deec85
+---Makefile diff---
+diff --git a/apps/taskflow/Makefile b/apps/taskflow/Makefile
+index 9f62f8c..39a4235 100644
+--- a/apps/taskflow/Makefile
++++ b/apps/taskflow/Makefile
+@@ -48,6 +48,10 @@ SSH_KEY  ?= $(HOME)/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+ BOX_HOST ?= ubuntu@ec2-54-242-233-117.compute-1.amazonaws.com
+ BOX_REPO ?= ~/tech-foundry
+ REGISTRY ?= ghcr.io/ratneshmurugesan
++# The box is x86_64; the Mac is arm64. vm-deploy builds for the BOX's arch
++# (QEMU-emulated on the Mac) so the images it pulls can actually run there.
++# (The local k3d `images` target stays host-arch/arm64 — it imports, never pulls.)
++VM_PLATFORM ?= linux/amd64
+ # The ghcr username (= the registry owner). Builds the pull secret on the box;
+ # pair with GITHUB_TOKEN (needs read:packages — write:packages implies it).
+ GHCR_USER ?= ratneshmurugesan
+@@ -149,9 +153,9 @@ k3d-down: ## tear it all down (cluster + images; the repo is untouched)
+ 
+ vm-deploy: ## the $0 VM (k3s) path: build+push to ghcr, helm upgrade on the box
+        @test -n "$(GITHUB_TOKEN)" || { echo "set GITHUB_TOKEN (ghcr push)"; exit 1; }
+-       docker build -t $(REGISTRY)/taskflow-py:$(TAG) ./py
+-       docker build -t $(REGISTRY)/taskflow-ts:$(TAG) ./ts
+-       docker build -t $(REGISTRY)/taskflow-web:$(TAG) \
++       docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-py:$(TAG) ./py
++       docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-ts:$(TAG) ./ts
++       docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-web:$(TAG) \
+          --build-arg NEXT_PUBLIC_AUTH0_DOMAIN=$(AUTH0_DOMAIN) \
+          --build-arg NEXT_PUBLIC_AUTH0_CLIENT_ID=$(AUTH0_CLIENT_ID) \
+          --build-arg NEXT_PUBLIC_AUTH0_AUDIENCE=$(AUTH0_AUDIENCE) \
+➜  tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 "$BOX" 'md5sum ~/tech-foundry/apps/taskflow/k8s/chart/templates/cellar.yaml' 2>&1
+dbdaca6bb8b52f44e9dc509beb04fd8a  /home/ubuntu/tech-foundry/apps/taskflow/k8s/chart/templates/cellar.yaml
+➜  tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+scp -i "$KEY" -o BatchMode=yes "$BOX:~/tech-foundry/apps/taskflow/k8s/chart/templates/cellar.yaml" /tmp/box-cellar.yaml 2>&1
+cd /Users/ratneshmurugesan/Tech/vault/repos/tech-foundry
+git show HEAD:apps/taskflow/k8s/chart/templates/cellar.yaml > /tmp/head-cellar.yaml
+echo "=== DIFF: box-version vs local-HEAD (what the box has that origin/dev lacks) ==="
+diff /tmp/head-cellar.yaml /tmp/box-cellar.yaml
+echo "=== rc=$? (0=identical) ==="
+cellar.yaml                                                                                       100%   11KB  23.9KB/s   00:00    
+=== DIFF: box-version vs local-HEAD (what the box has that origin/dev lacks) ===
+58a59,98
+>       # Runs as the postgres user (999), NOT root. On this k3s node the official
+>       # entrypoint is unusable by EITHER privilege path (the 2026-12-07 finding):
+>       #   - as root  -> the entrypoint's `gosu postgres` busy-loops at 100% CPU
+>       #     (no child ever spawned) => the 45h "Running 0/1" hang.
+>       #   - as 999   -> the entrypoint's temp-server `pg_ctl stop` hits EPERM
+>       #     (the node's AppArmor blocks a non-root process from signaling another
+>       #     non-root process) => the pod Error-loops.
+>       # So we BYPASS the entrypoint and run `postgres` directly, doing init +
+>       # DB-creation by hand (no gosu, no temp-server, no pg_ctl).
+>       securityContext:
+>         runAsUser: 999
+>         runAsGroup: 999
+>       initContainers:
+>         # The local-path volume is root-owned when fresh; make it 999-writable
+>         # before initdb (initdb as 999 cannot write a root-owned directory).
+>         - name: chown-data
+>           image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
+>           command: ["sh", "-c", "chown -R 999:999 /var/lib/postgresql/data"]
+>           securityContext:
+>             runAsUser: 0
+>             runAsGroup: 0
+>           volumeMounts:
+>             - name: data
+>               mountPath: /var/lib/postgresql/data
+>         # initdb only on first boot (idempotent: skips when the cluster exists).
+>         # trust auth is fine here: the cellar is a ClusterIP Service (never
+>         # exposed; only the web sits behind the tunnel), so in-cluster trust is
+>         # safe for this $0 dev stack. RLS (ADR-017) still binds per-role.
+>         - name: initdb
+>           image: "{{ .Values.cellar.image }}:{{ .Values.cellar.tag }}"
+>           command:
+>             - sh
+>             - -c
+>             - test -f /var/lib/postgresql/data/PG_VERSION || initdb -U postgres --auth-local=trust --auth-host=trust
+>           securityContext:
+>             runAsUser: 999
+>             runAsGroup: 999
+>           volumeMounts:
+>             - name: data
+>               mountPath: /var/lib/postgresql/data
+62,63c102,140
+<           ports:
+<             - containerPort: 5432
+---
+>           # Run `postgres` DIRECTLY (not the entrypoint). Start the real server,
+>           # create the app database (idempotent), then `wait` on it so the
+>           # container stays up. No gosu, no temp-server, no pg_ctl.
+>           command:
+>             - sh
+>             - -c
+>             - |
+>               set -e
+>               # A stale postmaster.pid from a dirty shutdown makes postgres refuse
+>               # to start ("PID N exists but does not respond" — in a fresh
+>               # container that PID belongs to an unrelated process). At container
+>               # start the previous postgres is ALWAYS dead (new PID namespace),
+>               # so any pid file present is stale by construction. This is what
+>               # broke the 2026-12-10 crash loop: SIGKILL'd boot -> stale pid ->
+>               # postgres never starts -> liveness kills -> repeat.
+>               rm -f /var/lib/postgresql/data/postmaster.pid
+>               postgres -D /var/lib/postgresql/data -c listen_addresses='*' &
+>               PGPID=$!
+>               until pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
+>               psql -U postgres -tAc "SELECT 1 FROM pg_database WHERE datname='{{ .Values.cellar.database }}'" | grep -q 1 || \
+>                 psql -U postgres -c "CREATE DATABASE {{ .Values.cellar.database }};"
+>               # Trust in-cluster TCP. `initdb --auth-host=trust` only covers
+>               # 127.0.0.1/::1, so cross-pod connections (10.42.0.x) are refused
+>               # ("no pg_hba.conf entry") — which wedges the init Job's
+>               # wait-for-cellar and the kitchens' connections. The cellar is a
+>               # ClusterIP Service (never exposed; only web sits behind the
+>               # tunnel), so trusting all in-cluster hosts is safe for this $0
+>               # stack. Idempotent: grep-guard so a persisted data dir isn't
+>               # double-appended on every boot.
+>               grep -qE '^host[[:space:]]+all[[:space:]]+all[[:space:]]+0\.0\.0\.0/0' /var/lib/postgresql/data/pg_hba.conf || \
+>                 echo "host all all 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pg_hba.conf
+>               psql -U postgres -c "SELECT pg_reload_conf()" >/dev/null
+>               # Forward SIGTERM/SIGINT to postgres for a CLEAN shutdown. Without
+>               # this, k8s SIGKILLs `sh` and postgres dies mid-write -> dirty
+>               # shutdown -> stale pid file + WAL replay on next boot (the
+>               # 2026-12-10 crash loop). `wait` returns early when the trap
+>               # fires, so loop until postgres has actually exited.
+>               trap 'kill -TERM $PGPID 2>/dev/null' TERM INT
+>               while kill -0 $PGPID 2>/dev/null; do wait $PGPID || true; done
+65,73c142,149
+<             # The OWNER role. taskflow_app is NOT created here — cellar.sql creates it.
+<             - name: POSTGRES_USER
+<               value: "postgres"
+<             - name: POSTGRES_PASSWORD
+<               valueFrom:
+<                 secretKeyRef: { name: taskflow, key: CELLAR_ADMIN_PASSWORD }
+<             - name: POSTGRES_DB
+<               valueFrom:
+<                 secretKeyRef: { name: taskflow, key: CELLAR_DB }
+---
+>             - name: PGDATA
+>               value: /var/lib/postgresql/data
+>           ports:
+>             - name: pg
+>               containerPort: 5432
+>           # Ready only once the app database exists and answers (local socket,
+>           # trust). Gating on the DB (not just the server) so dependents that
+>           # connect to `…/taskflow` never race a not-yet-created database.
+75d150
+<             # The cellar is "ready" when psql can reach it. Kitchens gate on this.
+77c152
+<               command: ["pg_isready", "-U", "postgres", "-d", "taskflow"]
+---
+>               command: ["sh", "-c", "psql -U postgres -d {{ .Values.cellar.database }} -c 'SELECT 1' >/dev/null 2>&1"]
+79a155,169
+>             timeoutSeconds: 3
+>             failureThreshold: 30
+>           # If the server dies (or the setup loop wedges), restart the container.
+>           # Generous grace (60s + 15x15s = 285s): a crash recovery on the box's
+>           # slow disk ends with a full checkpoint (~93s measured 2026-12-10)
+>           # during which pg_isready reports "rejecting connections" — an
+>           # aggressive probe SIGKILLs mid-recovery, and recovery restarts from
+>           # the same WAL point every time, so the loop never converges.
+>           livenessProbe:
+>             exec:
+>               command: ["pg_isready", "-U", "postgres"]
+>             initialDelaySeconds: 60
+>             periodSeconds: 15
+>             timeoutSeconds: 5
+>             failureThreshold: 15
+124,125c214,216
+<         #    pg_isready needs no password (it only checks the server accepts
+<         #    connections); the schema is created by db-push, so we don't check tables.
+---
+>         #    We wait for the DATABASE (not just the server): the cellar's main
+>         #    container creates it during startup, and db-push needs it to exist.
+>         #    trust auth => no password required for this check.
+131c222
+<             - until pg_isready -U postgres -h taskflow-cellar >/dev/null 2>&1; do sleep 2; done
+---
+>             - until psql -U postgres -h taskflow-cellar -d {{ .Values.cellar.database }} -c 'SELECT 1' >/dev/null 2>&1; do sleep 2; done
+=== rc=1 (0=identical) ===
+➜  tech-foundry git:(dev) ✗  diff /tmp/box-cellar.yaml apps/taskflow/k8s/chart/templates/cellar.yaml; echo "=== rc=$? (1=diffs shown above are the ONLY differences) ==="
+67a68,77
+>       #
+>       # appArmorProfile: Unconfined — the 2026-12-11 finding. The node's
+>       # AppArmor profile blocks ALL inter-process signaling for confined
+>       # containers (proven with scratch pods: `kill` of a same-UID child ->
+>       # EPERM under the default profile, exit 0 when Unconfined). That breaks
+>       # postgres INTERNALLY: `pg_reload_conf()` (backend->postmaster SIGHUP)
+>       # and the end-of-recovery checkpoint (postmaster->checkpointer) both
+>       # fail "Permission denied" => recovery never finishes => liveness
+>       # SIGKILLs => the 102-restart crash loop. Unconfined restores signaling.
+>       # (postgres must stay 999 — the binary refuses to run as root.)
+70a81,82
+>         appArmorProfile:
+>           type: Unconfined
+92c104,112
+<             - test -f /var/lib/postgresql/data/PG_VERSION || initdb -U postgres --auth-local=trust --auth-host=trust
+---
+>             - |
+>               test -f /var/lib/postgresql/data/PG_VERSION || initdb -U postgres --auth-local=trust --auth-host=trust
+>               # Arm the cross-pod hba entry at INIT time, not just at main-container
+>               # start: initdb --auth-host=trust only covers 127.0.0.1/::1, so a
+>               # fresh first boot would refuse the init Job's + kitchens' TCP
+>               # connections until a reload lands. Written before postgres starts,
+>               # it is read at boot — no reload race. Idempotent (grep-guarded).
+>               grep -qE '^host[[:space:]]+all[[:space:]]+all[[:space:]]+0\.0\.0\.0/0' /var/lib/postgresql/data/pg_hba.conf || \
+>                 echo "host all all 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pg_hba.conf
+=== rc=1 (1=diffs shown above are the ONLY differences) ===
+➜  tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+LOCAL=/Users/ratneshmurugesan/Tech/vault/repos/tech-foundry
+scp -i "$KEY" -o BatchMode=yes "$LOCAL/apps/taskflow/k8s/chart/templates/cellar.yaml" "$BOX:~/tech-foundry/apps/taskflow/k8s/chart/templates/cellar.yaml" && \
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 "$BOX" '
+echo "=== cleanup scratch pods ==="
+kubectl -n taskflow delete pod tf-sigtest-confined tf-sigtest-unconfined --wait=false 2>&1 | tail -2
+cd ~/tech-foundry
+echo "=== helm upgrade (fixed chart) ==="
+helm upgrade --install taskflow apps/taskflow/k8s/chart -n taskflow --create-namespace \
+  -f apps/taskflow/k8s/chart/values.vm.yaml \
+  --set-file cellarSql=apps/taskflow/cellar.sql \
+  --set images.py.repository=ghcr.io/ratneshmurugesan/taskflow-py \
+  --set images.ts.repository=ghcr.io/ratneshmurugesan/taskflow-ts \
+  --set images.web.repository=ghcr.io/ratneshmurugesan/taskflow-web \
+  --set images.py.tag=latest --set images.ts.tag=latest --set images.web.tag=latest \
+  --set ingress.host=taskflow-k8s.ratnesh-foundry.space
+echo "=== cellar rollout (recovery must complete now) ==="
+kubectl -n taskflow rollout status statefulset/taskflow-cellar --timeout=300s
+echo "=== init job (db-push + cellar.sql) ==="
+kubectl -n taskflow wait --for=condition=complete job/taskflow-cellar-init --timeout=240s
+kubectl -n taskflow logs job/taskflow-cellar-init --all-containers --tail=4 2>&1 | tail -6
+echo "=== kitchens: fresh start against healthy cellar ==="
+kubectl -n taskflow rollout restart deploy/taskflow-py deploy/taskflow-ts
+kubectl -n taskflow rollout status deploy/taskflow-py --timeout=180s
+kubectl -n taskflow rollout status deploy/taskflow-ts --timeout=180s
+kubectl -n taskflow rollout status deploy/taskflow-web --timeout=120s
+echo "=== FINAL STATE ==="
+kubectl -n taskflow get pods
+' 2>&1 | grep -vE "^\s*$"
+cellar.yaml                                                                                       100%   12KB  51.0KB/s   00:00    
+=== cleanup scratch pods ===
+pod "tf-sigtest-confined" deleted from taskflow namespace
+pod "tf-sigtest-unconfined" deleted from taskflow namespace
+=== helm upgrade (fixed chart) ===
+=== cellar rollout (recovery must complete now) ===
+Error: UPGRADE FAILED: post-upgrade hooks failed: 1 error occurred:
+        * timed out waiting for the condition
+Waiting for 1 pods to be ready...
+=== init job (db-push + cellar.sql) ===
+error: timed out waiting for the condition
+error: timed out waiting for the condition on jobs/taskflow-cellar-init
+Error from server (BadRequest): container "cellar-setup" in pod "taskflow-cellar-init-6zkxd" is waiting to start: PodInitializing
+=== kitchens: fresh start against healthy cellar ===
+deployment.apps/taskflow-py restarted
+deployment.apps/taskflow-ts restarted
+Waiting for deployment "taskflow-py" rollout to finish: 0 out of 1 new replicas have been updated...
+Waiting for deployment "taskflow-py" rollout to finish: 1 old replicas are pending termination...
+
+tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 "$BOX" '
+echo "=== node health ==="
+kubectl get nodes -o wide
+kubectl describe node ip-172-31-7-216 | sed -n "/Conditions:/,/Addresses:/p" | head -12
+echo ""
+echo "=== cellar pod: does it have the Unconfined profile? + restart count ==="
+kubectl -n taskflow get pod taskflow-cellar-0 -o jsonpath="{.spec.securityContext}{"|"}{.status.containerStatuses[0].restartCount}{"|"}{.status.containerStatuses[0].state}{\"\\n\"}"
+echo ""
+echo "=== cellar current-run log: startup + errors (probe FATALs filtered) ==="
+kubectl -n taskflow logs taskflow-cellar-0 -c postgres 2>&1 | grep -vE "in recovery mode|rejecting connections|starting up" | tail -25
+echo ""
+echo "=== web pod: why is its init stuck? ==="
+kubectl -n taskflow describe pod taskflow-web-858fbbbfd5-qhp6r 2>&1 | sed -n "/Init Containers:/,/Containers:/p" | head -20
+kubectl -n taskflow describe pod taskflow-web-858fbbbfd5-qhp6r 2>&1 | sed -n "/Events:/,$p" | head -12
+echo ""
+echo "=== disk + memory on node ==="
+df -h /var/lib/rancher/k3s | tail -2
+free -m | head -3
+' 2>&1 | grep -vE "^\s*$"
+=== node health ===
+NAME              STATUS   ROLES           AGE     VERSION        INTERNAL-IP    EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION           CONTAINER-RUNTIME
+ip-172-31-27-58   Ready    control-plane   6d14h   v1.37.3+k3s1   172.31.27.58   <none>        Ubuntu 26.04.1 LTS   7.0.0-1018-aws (amd64)   containerd://2.3.7-k3s1
+Error from server (NotFound): nodes "ip-172-31-7-216" not found
+=== cellar pod: does it have the Unconfined profile? + restart count ===
+bash: line 7: }{.status.containerStatuses[0].restartCount}{: command not found
+bash: line 7: }{.status.containerStatuses[0].state}{"\n"}: command not found
+=== cellar current-run log: startup + errors (probe FATALs filtered) ===
+error: error parsing jsonpath {.spec.securityContext}{, unclosed action
+2026-12-11 07:51:02.930 UTC [8] LOG:  starting PostgreSQL 15.20 (Debian 15.20-1.pgdg13+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 14.2.0-19) 14.2.0, 64-bit
+2026-12-11 07:51:02.930 UTC [8] LOG:  listening on IPv4 address "0.0.0.0", port 5432
+2026-12-11 07:51:02.930 UTC [8] LOG:  listening on IPv6 address "::", port 5432
+2026-12-11 07:51:02.938 UTC [8] LOG:  listening on Unix socket "/var/run/postgresql/.s.PGSQL.5432"
+2026-12-11 07:51:02.951 UTC [13] LOG:  database system was interrupted while in recovery at 2026-12-11 07:41:30 UTC
+2026-12-11 07:51:02.951 UTC [13] HINT:  This probably means that some data is corrupted and you will have to use the last backup for recovery.
+2026-12-11 07:51:02.976 UTC [13] LOG:  database system was not properly shut down; automatic recovery in progress
+2026-12-11 07:51:02.980 UTC [13] LOG:  redo starts at 0/1950258
+2026-12-11 07:51:02.981 UTC [13] LOG:  invalid record length at 0/1950340: wanted 24, got 0
+2026-12-11 07:51:02.981 UTC [13] LOG:  redo done at 0/1950308 system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+2026-12-11 07:52:02.918 UTC [13] FATAL:  could not signal for checkpoint: Permission denied
+2026-12-11 07:52:02.921 UTC [8] LOG:  startup process (PID 13) exited with exit code 1
+2026-12-11 07:52:02.921 UTC [8] LOG:  terminating any other active server processes
+2026-12-11 07:52:07.652 UTC [8] LOG:  issuing SIGKILL to recalcitrant children
+=== web pod: why is its init stuck? ===
+Init Containers:
+  wait-for-ts:
+    Container ID:  containerd://f4314ef68566bb8db0d7c3c1fc52350bacce22900ffa6c47487b90c2cabd29d8
+    Image:         ghcr.io/ratneshmurugesan/taskflow-web:latest
+    Image ID:      ghcr.io/ratneshmurugesan/taskflow-web@sha256:75fca10d6d6a3f59119a6a8d3c8ecc9053b39294eafd6056036b0ee84c9a6863
+    Port:          <none>
+    Host Port:     <none>
+    Command:
+      sh
+      -c
+      until wget -q --spider -T 5 http://taskflow-ts:8000/health; do sleep 2; done
+    State:          Running
+      Started:      Thu, 10 Dec 2026 16:57:19 +0000
+    Ready:          False
+    Restart Count:  0
+    Environment:    <none>
+    Mounts:
+      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-2cpnj (ro)
+Containers:
+sed: -e expression #1, char 10: unexpected `,'
+=== disk + memory on node ===
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root        15G   12G  3.1G  79% /
+               total        used        free      shared  buff/cache   available
+Mem:            3831        2113         450         306        1879        1717
+Swap:           2047          56        1991
+➜  tech-foundry git:(dev) ✗ 
+
+tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 "$BOX" '
+echo "=== STS spec: pod securityContext (did the chart land?) ==="
+kubectl -n taskflow get sts taskflow-cellar -o jsonpath="{.spec.template.spec.securityContext}{\"\\n\"}"
+echo "=== STS liveness probe ==="
+kubectl -n taskflow get sts taskflow-cellar -o jsonpath="{.spec.template.spec.containers[0].livenessProbe}{\"\\n\"}"
+echo ""
+echo "=== pod hash vs controller-revisions (was the pod ever recreated?) ==="
+kubectl -n taskflow get pod taskflow-cellar-0 -o jsonpath="{.metadata.annotations[controller-revision-hash]}{\"\\n\"}"
+kubectl -n taskflow get controllerrevision -l "app.kubernetes.io/name=taskflow,app=k8s,statefulset=taskflow-cellar" --sort-by=.metadata.creationTimestamp -o jsonpath="{range .items[*]}{.name}{\"  \"}{.creationTimestamp}{\"\\n\"}{end}" 2>/dev/null || kubectl -n taskflow get controllerrevision -l statefulset=taskflow-cellar --sort-by=.metadata.creationTimestamp -o custom-columns=NAME:.metadata.name,CREATED:.metadata.creationTimestamp 2>/dev/null
+echo ""
+echo "=== pod spec securityContext ==="
+kubectl -n taskflow get pod taskflow-cellar-0 -o jsonpath="{.spec.securityContext}{\"\\n\"}"
+echo "=== live apparmor state of the running postgres ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- cat /proc/self/attr/current 2>&1
+echo ""
+echo "=== did the checkpoint EVER complete in any run? ==="
+kubectl -n taskflow logs taskflow-cellar-0 -c postgres --previous 2>&1 | grep -E "checkpoint complete|signal for checkpoint|ready to accept" | tail -5
+echo ""
+echo "=== recent events (liveness kills) ==="
+kubectl -n taskflow get events --sort-by=.lastTimestamp 2>/dev/null | grep cellar | tail -5
+' 2>&1 | grep -vE "^\s*$"
+=== STS spec: pod securityContext (did the chart land?) ===
+{"appArmorProfile":{"type":"Unconfined"},"runAsGroup":999,"runAsUser":999}
+=== STS liveness probe ===
+{"exec":{"command":["pg_isready","-U","postgres"]},"failureThreshold":15,"initialDelaySeconds":60,"periodSeconds":15,"successThreshold":1,"timeoutSeconds":5}
+=== pod hash vs controller-revisions (was the pod ever recreated?) ===
+error: error parsing jsonpath {.metadata.annotations[controller-revision-hash]}{"\n"}, invalid array index controller-revision-hash
+=== pod spec securityContext ===
+{"runAsGroup":999,"runAsUser":999}
+=== live apparmor state of the running postgres ===
+cri-containerd.apparmor.d//&unconfined (enforce)
+=== did the checkpoint EVER complete in any run? ===
+2026-12-11 07:52:02.918 UTC [13] FATAL:  could not signal for checkpoint: Permission denied
+=== recent events (liveness kills) ===
+34m         Normal    Pulled              pod/taskflow-cellar-init-6zkxd      Container image "postgres:15" already present on machine and can be accessed by the pod
+11m         Warning   BackOff             pod/taskflow-cellar-0               Back-off restarting failed container postgres in pod taskflow-cellar-0_taskflow(bbfbd277-fe35-4444-be2e-74d7e526acb6)
+7m35s       Normal    Pulled              pod/taskflow-cellar-0               Container image "postgres:15" already present on machine and can be accessed by the pod
+2m52s       Normal    Killing             pod/taskflow-cellar-0               Container postgres failed liveness probe, will be restarted
+86s         Warning   Unhealthy           pod/taskflow-cellar-0               Readiness probe failed:
+➜  tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 "$BOX" '
+echo "=== STS updateStrategy (why no auto-recreate?) ==="
+kubectl -n taskflow get sts taskflow-cellar -o jsonpath="{.spec.updateStrategy}{\"\\n\"}"
+echo "=== init job: deadline + status ==="
+kubectl -n taskflow get job taskflow-cellar-init -o jsonpath="{.spec.activeDeadlineSeconds}{\"|\"}{.status}{\"\\n\"}"
+echo ""
+echo "=== DELETE the stale confined pod — STS must recreate it Unconfined ==="
+kubectl -n taskflow delete pod taskflow-cellar-0
+echo ""
+echo "=== new pod: spec + apparmor state ==="
+sleep 5
+kubectl -n taskflow get pod taskflow-cellar-0 -o jsonpath="{.spec.securityContext}{\"\\n\"}"
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- cat /proc/self/attr/current 2>&1 || echo "(container not up yet)"
+' 2>&1 | grep -vE "^\s*$"
+=== STS updateStrategy (why no auto-recreate?) ===
+{"rollingUpdate":{"maxUnavailable":1,"partition":0},"type":"RollingUpdate"}
+=== init job: deadline + status ===
+|{"active":1,"ready":0,"startTime":"2026-12-11T07:24:11Z","terminating":0,"uncountedTerminatedPods":{}}
+=== DELETE the stale confined pod — STS must recreate it Unconfined ===
+pod "taskflow-cellar-0" deleted from taskflow namespace
+=== new pod: spec + apparmor state ===
+{"appArmorProfile":{"type":"Unconfined"},"runAsGroup":999,"runAsUser":999}
+unconfined
+➜  tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+sleep 150
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 "$BOX" '
+echo "=== cellar: did recovery + checkpoint complete? ==="
+kubectl -n taskflow get pod taskflow-cellar-0
+kubectl -n taskflow logs taskflow-cellar-0 -c postgres 2>&1 | grep -E "ready to accept|checkpoint complete|signal for checkpoint|database system is ready" | tail -5
+echo ""
+echo "=== init job (should have unblocked) ==="
+kubectl -n taskflow get job taskflow-cellar-init
+kubectl -n taskflow logs job/taskflow-cellar-init --all-containers --tail=3 2>&1 | tail -5
+echo ""
+echo "=== all pods ==="
+kubectl -n taskflow get pods
+' 2>&1 | grep -vE "^\s*$"
+=== cellar: did recovery + checkpoint complete? ===
+NAME                READY   STATUS    RESTARTS   AGE
+taskflow-cellar-0   1/1     Running   0          4m27s
+2026-12-11 08:04:22.613 UTC [11] LOG:  checkpoint complete: wrote 3 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.005 s, sync=0.003 s, total=0.023 s; sync files=2, longest=0.002 s, average=0.002 s; distance=0 kB, estimate=0 kB
+2026-12-11 08:04:22.622 UTC [8] LOG:  database system is ready to accept connections
+=== init job (should have unblocked) ===
+Error from server (NotFound): jobs.batch "taskflow-cellar-init" not found
+error: error from server (NotFound): jobs.batch "taskflow-cellar-init" not found in namespace "taskflow"
+=== all pods ===
+NAME                            READY   STATUS    RESTARTS   AGE
+taskflow-cellar-0               1/1     Running   0          4m28s
+taskflow-py-76f554c65d-hvtl7    1/1     Running   0          30m
+taskflow-ts-5cbf664c97-2bvgb    1/1     Running   0          30m
+taskflow-web-858fbbbfd5-qhp6r   1/1     Running   0          15h
+➜  tech-foundry git:(dev) ✗ 
+
+tech-foundry git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem
+BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com
+ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=20 "$BOX" '
+echo "=== any jobs left? ==="
+kubectl -n taskflow get jobs 2>&1
+echo ""
+echo "=== does the DB have the schema? ==="
+kubectl -n taskflow exec taskflow-cellar-0 -c postgres -- psql -U postgres -d taskflow -c "\dt" 2>&1 | head -15
+' 2>&1 | grep -vE "^\s*$"
+echo "============================================"
+echo "=== STREET CHECK (from the Mac) ==="
+curl -sS -m 15 -o /dev/null -w "GET /workspaces -> HTTP %{http_code} (%{time_total}s)\n" https://taskflow-k8s.ratnesh-foundry.space/workspaces
+curl -sS -m 15 https://taskflow-k8s.ratnesh-foundry.space/workspaces | head -c 300; echo
+=== any jobs left? ===
+No resources found in taskflow namespace.
+=== does the DB have the schema? ===
+               List of relations
+ Schema |       Name        | Type  |  Owner   
+--------+-------------------+-------+----------
+ public | issues            | table | postgres
+ public | payment_plans     | table | postgres
+ public | projects          | table | postgres
+ public | workspace_members | table | postgres
+ public | workspaces        | table | postgres
+(5 rows)
+============================================
+=== STREET CHECK (from the Mac) ===
+GET /workspaces -> HTTP 200 (2.708551s)
+<!DOCTYPE html><html lang="en" class="T19VSG_variable _8Li5zG_variable h-full antialiased"><head><meta charSet="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/><link rel="stylesheet" href="/_next/static/chunks/0r31grdlrktbh.css" data-precedence="next"/><link rel="preload
+➜  tech-foundry git:(dev) ✗  cd /Users/ratneshmurugesan/Tech/vault/repos/tech-foundry
+echo "=== cellar.sql idempotency check (DROP/IF NOT EXISTS patterns) ==="
+grep -cE "DROP (ROLE|POLICY|TABLE|FUNCTION).*CASCADE|IF NOT EXISTS|IF EXISTS" apps/taskflow/cellar.sql
+grep -E "^-- |^DROP|^CREATE ROLE" apps/taskflow/cellar.sql | head -12
+=== cellar.sql idempotency check (DROP/IF NOT EXISTS patterns) ===
+6
+-- (idempotent; run as the `postgres` superuser, e.g. a one-shot `cellar-setup` service)
+-- 1) The app role: NOT superuser, NOT the table owner => RLS applies to it.
+-- DML only (no DDL — db-push/init own the schema). No sequences: IDs are app-generated.
+-- 2) Identity helpers. SECURITY DEFINER (owner = postgres, a superuser) so the inner
+--    reads of workspace_members / projects BYPASS RLS => no recursion, and fast.
+-- NOTE: all ID columns are TEXT (ULID strings, ADR-003), NOT native uuid — the helper
+--       params must be TEXT to match, or `text = uuid` has no operator and the CREATE fails.
+-- 3) The five policies. DOORLESS = '__doorless__' opens everything (doorless dev,
+--    the webhook, and the create-bootstrap — see Step 4). Otherwise: your rows only.
+--    (DROP first so re-runs are idempotent.)
+-- workspaces: see/touch a workspace iff you're a member of it (or doorless).
+DROP POLICY IF EXISTS ws_isolation ON workspaces;
+➜  tech-foundry git:(dev) ✗ 
+ taskflow git:(dev) ✗  echo "=== colima vm-type + rosetta config ===" && colima profile default status 2>/dev/null | head -20; echo "--- config file ---"; grep -iE "vmType|rosetta|vz|qemu|arch" ~/.colima/default/colima.yaml 2>/dev/null | head; echo "=== what is running in colima (a restart would stop these) ===" && docker ps --format '{{.Names}}  |  {{.Image}}  |  {{.Status}}' 2>/dev/null 
+=== colima vm-type + rosetta config ===
+--- config file ---
+# Architecture of the virtual machine (x86_64, aarch64, host).
+arch: aarch64
+# Virtual Machine type (krunkit, qemu, vz)
+# NOTE: this is macOS 13 only. For Linux and macOS <13.0, qemu is always used.
+# vz is macOS virtualization framework and requires macOS 13.
+# Default: qemu
+vmType: vz
+# Utilise rosetta for amd64 emulation (requires m1 mac and vmType `vz`)
+rosetta: false
+# Enable foreign architecture emulation via binfmt (e.g. amd64 on arm64, arm64 on amd64)
+=== what is running in colima (a restart would stop these) ===
+k3d-taskflow-serverlb  |  ghcr.io/k3d-io/k3d-proxy:5.9.0  |  Up 3 hours
+k3d-taskflow-server-0  |  rancher/k3s:v1.36.4-k3s1  |  Up 3 hours
+➜  taskflow git:(dev) ✗  
+➜  taskflow git:(dev) ✗  rm -f ts/Dockerfile.qemu-test ts/Dockerfile.node24-test && echo "removed throwaway test Dockerfiles" && echo "=== Rosetta installed on the Mac? ===" && (arch -x86_64 uname -m 2>&1 && echo "→ Rosetta IS available" || echo "→ Rosetta NOT installed (would need: softwareupdate --install-rosetta)")
+removed throwaway test Dockerfiles
+=== Rosetta installed on the Mac? ===
+x86_64
+→ Rosetta IS available
+➜  taskflow git:(dev) ✗ 
+
+tech-foundry git:(dev) ✗  echo "=== stopping colima (k3d cluster will briefly go down) ===" && colima stop 2>&1 && echo "=== enabling rosetta + starting ===" && colima start --rosetta 2>&1 | tail -15
+=== stopping colima (k3d cluster will briefly go down) ===
+INFO[0000] stopping colima                              
+INFO[0000] not running                                   context=vm
+INFO[0000] done                                         
+=== enabling rosetta + starting ===
+  -r, --runtime string              container runtime (containerd, docker, incus) (default "docker")
+      --save-config                 persist and overwrite config file with (newly) specified flags (default true)
+  -s, --ssh-agent                   forward SSH agent to the VM
+      --ssh-config                  generate SSH config in ~/.ssh/config (default true)
+      --ssh-port int                SSH server port
+      --template                    use the template file for initial configuration (default true)
+  -t, --vm-type string              virtual machine type (qemu, vz, krunkit) (default "vz")
+      --vz-rosetta                  enable Rosetta for amd64 emulation
+
+Global Flags:
+  -p, --profile string   profile name, for multiple instances (default "default")
+  -v, --verbose          enable verbose log
+      --very-verbose     enable more verbose log
+
+time="2026-12-12T08:55:04+05:30" level=fatal msg="unknown flag: --rosetta"
+➜  tech-foundry git:(dev) ✗  colima start --vz-rosetta 2>&1 | tail -20
+  "emulators": [
+    "python3.12",
+    "qemu-i386",
+    "qemu-x86_64",
+    "rosetta"
+  ]
+}
+  File: /proc/sys/fs/binfmt_misc/rosetta
+  Size: 0               Blocks: 0          IO Block: 4096   regular empty file
+Device: 0,41    Inode: 6427        Links: 1
+Access: (0644/-rw-r--r--)  Uid: (    0/    root)   Gid: (    0/    root)
+Access: 2026-12-12 08:58:41.018000002 +0530
+Modify: 2026-12-12 08:58:41.018000002 +0530
+Change: 2026-12-12 08:58:41.018000002 +0530
+ Birth: -
+time="2026-12-12T08:58:46+05:30" level=info msg="provisioning ..." context=docker
+colima
+Current context is now "colima"
+time="2026-12-12T08:58:47+05:30" level=info msg="starting ..." context=docker
+time="2026-12-12T08:58:48+05:30" level=info msg=done
+➜  tech-foundry git:(dev) ✗  cd /Users/ratneshmurugesan/Tech/vault/repos/tech-foundry/apps/taskflow && echo "START $(date +%T) — ts image under Rosetta (node:22-alpine)" && docker build --platform linux/amd64 -t taskflow-ts:rosetta-test ./ts 2>&1 | tail -30; echo "EXIT=${PIPESTATUS[0]} END $(date +%T)"
+START 09:02:12 — ts image under Rosetta (node:22-alpine)
+#8 17.76 + postgres 3.4.9
+#8 17.76 + zod 4.4.3
+#8 17.76 
+#8 17.76 devDependencies:
+#8 17.76 + @types/node 26.2.0
+#8 17.76 + drizzle-kit 0.31.11
+#8 17.76 + tsx 4.23.12
+#8 17.76 + typescript 5.9.3
+#8 17.76 + vitest 5.0.0
+#8 17.76 
+#8 17.85 Done in 14.9s using pnpm v11.24.0
+#8 DONE 18.0s
+
+#9 [5/6] COPY . .
+#9 DONE 0.0s
+
+#10 [6/6] RUN pnpm build
+#10 1.071 $ tsc
+#10 DONE 3.9s
+
+#11 exporting to image
+#11 exporting layers
+#11 exporting layers 3.3s done
+#11 exporting manifest sha256:5c273f3fc203333362f6568f7c01862dc4e999b2b51e35412689abc9919e6fb0
+#11 exporting manifest sha256:5c273f3fc203333362f6568f7c01862dc4e999b2b51e35412689abc9919e6fb0 done
+#11 exporting config sha256:508459c4c57d5d527b7440cff66ddcd65a622c93643121b4b73e315dda0ddf3b done
+#11 exporting attestation manifest sha256:9c2379cfc0b4420f88ae5eed561fb3612393bad45fad7449f43b2b7637887f54 done
+#11 exporting manifest list sha256:65c2c5af5665ab65a8afa9db58c5151d1f65fdf31a0b5426f5468d78229c1ca6 done
+#11 naming to docker.io/library/taskflow-ts:rosetta-test done
+#11 DONE 3.3s
+EXIT= END 09:02:38
+➜  taskflow git:(dev) ✗ 
+
+taskflow git:(dev) ✗  docker rmi taskflow-ts:rosetta-test 2>&1 | tail -2 && cd /Users/ratneshmurugesan/Tech/vault/repos/tech-foundry/apps/taskflow && echo "=== running make vm-deploy ===" && make vm-deploy 2>&1
+Untagged: taskflow-ts:rosetta-test
+Deleted: sha256:65c2c5af5665ab65a8afa9db58c5151d1f65fdf31a0b5426f5468d78229c1ca6
+=== running make vm-deploy ===
+set GITHUB_TOKEN (ghcr push)
+make: *** [vm-deploy] Error 1
+➜  taskflow git:(dev) ✗  grep -n -A5 "GITHUB_TOKEN" Makefile | head -30
+62:# pair with GITHUB_TOKEN (needs read:packages — write:packages implies it).
+63-GHCR_USER ?= ratneshmurugesan
+64-# The k3s stack's OWN public hostname — distinct from compose's two
+65-# (taskflow-fe / taskflow) so the two stacks run side by side, no tunnel fight.
+66-# Must match values.vm.yaml's ingress.host. The tunnel routes it to :80 (Traefik).
+67-VM_HOST ?= taskflow-k8s.ratnesh-foundry.space
+--
+161:    @test -n "$(GITHUB_TOKEN)" || { echo "set GITHUB_TOKEN (ghcr push)"; exit 1; }
+162-    docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-py:$(TAG) ./py
+163-    docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-ts:$(TAG) ./ts
+164-    docker build --platform $(VM_PLATFORM) -t $(REGISTRY)/taskflow-web:$(TAG) \
+165-      --build-arg NEXT_PUBLIC_AUTH0_DOMAIN=$(AUTH0_DOMAIN) \
+166-      --build-arg NEXT_PUBLIC_AUTH0_CLIENT_ID=$(AUTH0_CLIENT_ID) \
+--
+179:    # the COMPLETE manifest on the Mac (GHCR_USER + GITHUB_TOKEN) and ship that
+180-    # static file, then `kubectl apply -f` it on the box. No remote command
+181-    # substitution / printf: the earlier `B64=$(base64 ...)` inside the
+182-    # double-quoted ssh arg was eaten by the LOCAL shell before it reached the
+183-    # box (it arrived as `\64`). A static file has nothing for a shell to mangle.
+184-    # Idempotent: re-running refreshes the token. The token is base64 (reversible)
+--
+188:    @GHCR_AUTH=$$(printf '%s:%s' '$(GHCR_USER)' '$(GITHUB_TOKEN)' | base64 | tr -d '\n') && \
+189-     B64=$$(printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' "$$GHCR_AUTH" | base64 | tr -d '\n') && \
+190-     printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: ghcr-pull\n  namespace: $(NS)\ntype: kubernetes.io/dockerconfigjson\ndata:\n  .dockerconfigjson: %s\n' "$$B64" > /tmp/ghcr-pull-secret.yaml
+191-    @scp -i $(SSH_KEY) -o BatchMode=yes /tmp/ghcr-pull-secret.yaml $(BOX_HOST):/tmp/ghcr-pull-secret.yaml
+192-    @ssh -i $(SSH_KEY) -o BatchMode=yes $(BOX_HOST) \
+193-       "kubectl create namespace $(NS) --dry-run=client -o yaml | kubectl apply -f - && \
+➜  taskflow git:(dev) ✗ export GITHUB_TOKEN=sample-token
+➜  taskflow git:(dev) ✗ make vm-deploy                                              
+docker build --platform linux/amd64 -t ghcr.io/ratneshmurugesan/taskflow-py:ca4f9b2 ./py
+[+] Building 0.1s (11/11) FINISHED                                                                                    docker:colima
+ => [internal] load build definition from Dockerfile                                                                           0.0s
+ => => transferring dockerfile: 3.75kB                                                                                         0.0s
+ => [internal] load metadata for docker.io/library/python:3.12-slim                                                            0.0s
+ => [internal] load .dockerignore                                                                                              0.0s
+ => => transferring context: 115B                                                                                              0.0s
+ => [1/6] FROM docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016      0.0s
+ => => resolve docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016      0.0s
+ => [internal] load build context                                                                                              0.0s
+ => => transferring context: 6.81kB                                                                                            0.0s
+ => CACHED [2/6] RUN pip install --no-cache-dir "uv==0.11.26"                                                                  0.0s
+ => CACHED [3/6] WORKDIR /app                                                                                                  0.0s
+ => CACHED [4/6] COPY pyproject.toml uv.lock* ./                                                                               0.0s
+ => CACHED [5/6] RUN uv sync --frozen --no-dev --no-install-project                                                            0.0s
+ => CACHED [6/6] COPY . .                                                                                                      0.0s
+ => exporting to image                                                                                                         0.0s
+ => => exporting layers                                                                                                        0.0s
+ => => exporting manifest sha256:e9668216f15efd366c39ffa740464ee515a9b7e2694650d1675e5b60533346d3                              0.0s
+ => => exporting config sha256:4bc94ba2be92bf602df4fcaf17ce52d7a4daf3cc3c79003c3e6cc91dcba61b85                                0.0s
+ => => exporting attestation manifest sha256:2b7ec14b64706f068fb3e2be9ff6f9b1f8e0d1bbe6bac3273555b4b78c855309                  0.0s
+ => => exporting manifest list sha256:b1e4789c604015660d522b315c3ff63b9658a51d608c7006f85644dd6a9c7cd9                         0.0s
+ => => naming to ghcr.io/ratneshmurugesan/taskflow-py:ca4f9b2                                                                  0.0s
+docker build --platform linux/amd64 -t ghcr.io/ratneshmurugesan/taskflow-ts:ca4f9b2 ./ts
+[+] Building 0.1s (11/11) FINISHED                                                                                    docker:colima
+ => [internal] load build definition from Dockerfile                                                                           0.0s
+ => => transferring dockerfile: 4.43kB                                                                                         0.0s
+ => [internal] load metadata for docker.io/library/node:22-alpine                                                              0.0s
+ => [internal] load .dockerignore                                                                                              0.0s
+ => => transferring context: 678B                                                                                              0.0s
+ => [1/6] FROM docker.io/library/node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694        0.0s
+ => => resolve docker.io/library/node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694        0.0s
+ => [internal] load build context                                                                                              0.0s
+ => => transferring context: 2.39kB                                                                                            0.0s
+ => CACHED [2/6] WORKDIR /app                                                                                                  0.0s
+ => CACHED [3/6] COPY package.json pnpm-lock.yaml* pnpm-workspace.yaml* ./                                                     0.0s
+ => CACHED [4/6] RUN corepack enable && corepack prepare pnpm@11.24.0 --activate && pnpm install --frozen-lockfile             0.0s
+ => CACHED [5/6] COPY . .                                                                                                      0.0s
+ => CACHED [6/6] RUN pnpm build                                                                                                0.0s
+ => exporting to image                                                                                                         0.0s
+ => => exporting layers                                                                                                        0.0s
+ => => exporting manifest sha256:5c273f3fc203333362f6568f7c01862dc4e999b2b51e35412689abc9919e6fb0                              0.0s
+ => => exporting config sha256:508459c4c57d5d527b7440cff66ddcd65a622c93643121b4b73e315dda0ddf3b                                0.0s
+ => => exporting attestation manifest sha256:374fee1c5a578f428fb886e9582451936c4a5fc41130c1091d2663771591a280                  0.0s
+ => => exporting manifest list sha256:d9577ce2159e4a9e00dad1383b4b36b80a1344270ce1c301517909c9f1f71148                         0.0s
+ => => naming to ghcr.io/ratneshmurugesan/taskflow-ts:ca4f9b2                                                                  0.0s
+docker build --platform linux/amd64 -t ghcr.io/ratneshmurugesan/taskflow-web:ca4f9b2 \
+          --build-arg NEXT_PUBLIC_AUTH0_DOMAIN=dev-qr8x8ecg3nfb603i.uk.auth0.com \
+          --build-arg NEXT_PUBLIC_AUTH0_CLIENT_ID=2EqnJwC1PRmYpkhdX0VxkE2Gf8f9d3oT \
+          --build-arg NEXT_PUBLIC_AUTH0_AUDIENCE=https://dev-qr8x8ecg3nfb603i.uk.auth0.com/api/v2/ \
+          --build-arg BACKEND_URL=http://taskflow-ts:8000 \
+          ./web
+[+] Building 86.9s (14/14) FINISHED                                                                                   docker:colima
+ => [internal] load build definition from Dockerfile                                                                           0.0s
+ => => transferring dockerfile: 4.24kB                                                                                         0.0s
+ => [internal] load metadata for docker.io/library/node:22-alpine                                                              0.0s
+ => [internal] load .dockerignore                                                                                              0.0s
+ => => transferring context: 159B                                                                                              0.0s
+ => CACHED [base 1/2] FROM docker.io/library/node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e  0.0s
+ => => resolve docker.io/library/node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694        0.0s
+ => [internal] load build context                                                                                              0.0s
+ => => transferring context: 356.61kB                                                                                          0.0s
+ => [base 2/2] RUN corepack enable                                                                                             0.4s
+ => [deps 1/3] WORKDIR /app                                                                                                    0.0s
+ => [deps 2/3] COPY package.json package-lock.json ./                                                                          0.0s
+ => [deps 3/3] RUN npm ci                                                                                                     59.3s
+ => [build 2/4] COPY --from=deps /app/node_modules ./node_modules                                                              1.0s 
+ => [build 3/4] COPY . .                                                                                                       0.1s 
+ => [build 4/4] RUN npm run build                                                                                             10.9s 
+ => [run 2/2] COPY --from=build /app ./                                                                                        1.0s 
+ => exporting to image                                                                                                        12.5s 
+ => => exporting layers                                                                                                       12.5s 
+ => => exporting manifest sha256:8cbe3dc4abcea6e52e6a2368ebc8fc7bb0326ce420fdca5f75514bc924f9ae75                              0.0s 
+ => => exporting config sha256:d672f16f83f04ff50669f4a7bd2da0d981c2b40dcf9efc536e1e16401a44e021                                0.0s 
+ => => exporting attestation manifest sha256:11926cc40667c8397c988bd2c577bad9996ec5b755df5c06d52fae4051d92ad0                  0.0s 
+ => => exporting manifest list sha256:cec98f0acb66fddcdaaed6cf3da8e2ed9035c3d0dfd668a1f99c029f9369d9e1                         0.0s
+ => => naming to ghcr.io/ratneshmurugesan/taskflow-web:ca4f9b2                                                                 0.0s
+docker push ghcr.io/ratneshmurugesan/taskflow-py:ca4f9b2
+The push refers to repository [ghcr.io/ratneshmurugesan/taskflow-py]
+529f32b4cbff: Pushed 
+e3e428093f5e: Layer already exists 
+92d499b47369: Pushed 
+7c97f44923de: Pushed 
+286d8c291daa: Layer already exists 
+40748add9f4f: Layer already exists 
+30cf67d7101c: Layer already exists 
+f00fe43b9c63: Pushed 
+a6bb7fd07a91: Pushed 
+09f1bcaaff9e: Pushed 
+ca4f9b2: digest: sha256:b1e4789c604015660d522b315c3ff63b9658a51d608c7006f85644dd6a9c7cd9 size: 856
+docker push ghcr.io/ratneshmurugesan/taskflow-ts:ca4f9b2
+The push refers to repository [ghcr.io/ratneshmurugesan/taskflow-ts]
+cdf991752116: Layer already exists 
+8082ec7f613b: Layer already exists 
+d6bd30a20a53: Pushed 
+e081c93a0614: Pushed 
+6c7468ef01eb: Pushed 
+3a0479714f29: Pushed 
+b07246eedb32: Layer already exists 
+916b0eb93fde: Layer already exists 
+7bfc10abc877: Pushed 
+747ba71f8374: Pushed 
+ca4f9b2: digest: sha256:d9577ce2159e4a9e00dad1383b4b36b80a1344270ce1c301517909c9f1f71148 size: 856
+docker push ghcr.io/ratneshmurugesan/taskflow-web:ca4f9b2
+The push refers to repository [ghcr.io/ratneshmurugesan/taskflow-web]
+f3132c078bd8: Pushed 
+f303a1643aef: Pushed 
+8082ec7f613b: Layer already exists 
+b07246eedb32: Layer already exists 
+c1c56dfb099a: Pushed 
+b93572847a3d: Pushed 
+916b0eb93fde: Layer already exists 
+cdf991752116: Layer already exists 
+ca4f9b2: digest: sha256:cec98f0acb66fddcdaaed6cf3da8e2ed9035c3d0dfd668a1f99c029f9369d9e1 size: 856
+ssh -i /Users/ratneshmurugesan/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem -o BatchMode=yes ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com \
+          "command -v k3s >/dev/null || { echo 'k3s not on the box yet (it runs compose, ADR-016) — install k3s + helm + kubectl first'; exit 1; }; \
+           command -v helm >/dev/null || { echo 'helm not on the box — install it first (see k8s/README.md §8)'; exit 1; }; \
+           command -v kubectl >/dev/null || { echo 'kubectl not on the box — install it (or symlink k3s kubectl)'; exit 1; }"
+# The ghcr packages are private. kubectl >= 1.37 removed `create secret
+# --from-file`, so we build the dockerconfigjson Secret as YAML. We build
+# the COMPLETE manifest on the Mac (GHCR_USER + GITHUB_TOKEN) and ship that
+# static file, then `kubectl apply -f` it on the box. No remote command
+# substitution / printf: the earlier `B64=` inside the
+# double-quoted ssh arg was eaten by the LOCAL shell before it reached the
+# box (it arrived as `\64`). A static file has nothing for a shell to mangle.
+# Idempotent: re-running refreshes the token. The token is base64 (reversible)
+# but only lives in /tmp on both ends and is deleted after. `@` keeps it out
+# of the echoed command.
+creating the ghcr pull secret on the box
+ghcr-pull-secret.yaml                                                                             100%  291     1.1KB/s   00:00    
+Warning: resource namespaces/taskflow is missing the kubectl.kubernetes.io/last-applied-configuration annotation which is required by kubectl apply. kubectl apply should only be used on resources created declaratively by either kubectl create --save-config or kubectl apply. The missing annotation will be patched automatically.
+namespace/taskflow configured
+secret/ghcr-pull configured
+ssh -i /Users/ratneshmurugesan/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem -o BatchMode=yes ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com \
+          "cd ~/tech-foundry && git fetch origin && git reset --hard origin/dev && \
+           helm upgrade --install taskflow apps/taskflow/k8s/chart -n taskflow --create-namespace \
+           -f apps/taskflow/k8s/chart/values.vm.yaml \
+           --set-file cellarSql=apps/taskflow/cellar.sql \
+           --set images.py.repository=ghcr.io/ratneshmurugesan/taskflow-py \
+           --set images.ts.repository=ghcr.io/ratneshmurugesan/taskflow-ts \
+           --set images.web.repository=ghcr.io/ratneshmurugesan/taskflow-web \
+           --set images.py.tag=ca4f9b2 --set images.ts.tag=ca4f9b2 --set images.web.tag=ca4f9b2 \
+           --set ingress.host=taskflow-k8s.ratnesh-foundry.space"
+HEAD is now at ca4f9b2 feat(taskflow): set default TAG to current commit's short SHA for unique and idempotent deployments
+From https://github.com/ratneshmurugesan/tech-foundry
+   a0b4092..ca4f9b2  dev        -> origin/dev
+ Release "taskflow" has been upgraded. Happy Helming!
+NAME: taskflow
+LAST DEPLOYED: Sat Dec 12 03:42:55 2026
+NAMESPACE: taskflow
+STATUS: deployed
+REVISION: 4
+TEST SUITE: None
+# A clear failure mode: wait for the workloads to be Ready on the box. An
+# ImagePullBackOff (bad/missing pull secret) surfaces HERE, not as an opaque
+# tunnel 404. `rollout status` returns non-zero on timeout -> make stops.
+waiting for the cellar + kitchens to be ready (on the box)
+ssh -i /Users/ratneshmurugesan/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem -o BatchMode=yes ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com \
+          "kubectl -n taskflow rollout status statefulset/taskflow-cellar --timeout=180s && \
+           kubectl -n taskflow rollout status deploy/taskflow-py --timeout=120s && \
+           kubectl -n taskflow rollout status deploy/taskflow-ts --timeout=120s && \
+           kubectl -n taskflow rollout status deploy/taskflow-web --timeout=120s && \
+           kubectl get pods -n taskflow"
+partitioned roll out complete: 1 new pods have been updated...
+deployment "taskflow-py" successfully rolled out
+deployment "taskflow-ts" successfully rolled out
+Waiting for deployment "taskflow-web" rollout to finish: 1 old replicas are pending termination...
+Waiting for deployment "taskflow-web" rollout to finish: 1 old replicas are pending termination...
+deployment "taskflow-web" successfully rolled out
+NAME                            READY   STATUS        RESTARTS   AGE
+taskflow-cellar-0               1/1     Running       0          19h
+taskflow-py-5666d5fd64-bh4b2    1/1     Running       0          47s
+taskflow-py-76f554c65d-hvtl7    1/1     Terminating   0          20h
+taskflow-ts-5fc49b78b7-sv2gr    1/1     Running       0          47s
+taskflow-web-5968b889b9-bbdjk   1/1     Running       0          47s
+taskflow-web-858fbbbfd5-qhp6r   1/1     Terminating   0          34h
+# The street is the test: curl from THIS machine. /workspaces (not /): the
+# web root 404s for non-JS clients (the documented quirk), /workspaces is 200.
+street proof: https://taskflow-k8s.ratnesh-foundry.space/workspaces
+  ... 502
+tunnel OK (200) after ~10s
+➜  taskflow git:(dev) ✗  
+➜  taskflow git:(dev) ✗  if [ -n "$GITHUB_TOKEN" ]; then echo "GITHUB_TOKEN is set in this shell"; else echo "GITHUB_TOKEN NOT set in this shell"; fi; ls ~/Tech/vault/repos/tech-foundry/apps/taskflow/.env* 2>/dev/null; grep -l "GITHUB_TOKEN" ~/Tech/vault/repos/tech-foundry/apps/taskflow/.env* 2>/dev/null || echo "(no .env with token)"
+GITHUB_TOKEN is set in this shell
+/Users/ratneshmurugesan/Tech/vault/repos/tech-foundry/apps/taskflow/.env.example
+(no .env with token)
+➜  taskflow git:(dev) ✗ 
+ taskflow git:(dev) ✗  make vm-deploy 2>&1 | tail -50
+# substitution / printf: the earlier `B64=` inside the
+# double-quoted ssh arg was eaten by the LOCAL shell before it reached the
+# box (it arrived as `\64`). A static file has nothing for a shell to mangle.
+# Idempotent: re-running refreshes the token. The token is base64 (reversible)
+# but only lives in /tmp on both ends and is deleted after. `@` keeps it out
+# of the echoed command.
+creating the ghcr pull secret on the box
+namespace/taskflow unchanged
+secret/ghcr-pull unchanged
+ssh -i /Users/ratneshmurugesan/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem -o BatchMode=yes ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com \
+          "cd ~/tech-foundry && git fetch origin && git reset --hard origin/dev && \
+           helm upgrade --install taskflow apps/taskflow/k8s/chart -n taskflow --create-namespace \
+           -f apps/taskflow/k8s/chart/values.vm.yaml \
+           --set-file cellarSql=apps/taskflow/cellar.sql \
+           --set images.py.repository=ghcr.io/ratneshmurugesan/taskflow-py \
+           --set images.ts.repository=ghcr.io/ratneshmurugesan/taskflow-ts \
+           --set images.web.repository=ghcr.io/ratneshmurugesan/taskflow-web \
+           --set images.py.tag=ca4f9b2 --set images.ts.tag=ca4f9b2 --set images.web.tag=ca4f9b2 \
+           --set ingress.host=taskflow-k8s.ratnesh-foundry.space"
+HEAD is now at ca4f9b2 feat(taskflow): set default TAG to current commit's short SHA for unique and idempotent deployments
+Release "taskflow" has been upgraded. Happy Helming!
+NAME: taskflow
+LAST DEPLOYED: Sat Dec 12 03:51:10 2026
+NAMESPACE: taskflow
+STATUS: deployed
+REVISION: 5
+TEST SUITE: None
+# A clear failure mode: wait for the workloads to be Ready on the box. An
+# ImagePullBackOff (bad/missing pull secret) surfaces HERE, not as an opaque
+# tunnel 404. `rollout status` returns non-zero on timeout -> make stops.
+waiting for the cellar + kitchens to be ready (on the box)
+ssh -i /Users/ratneshmurugesan/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem -o BatchMode=yes ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com \
+          "kubectl -n taskflow rollout status statefulset/taskflow-cellar --timeout=180s && \
+           kubectl -n taskflow rollout status deploy/taskflow-py --timeout=120s && \
+           kubectl -n taskflow rollout status deploy/taskflow-ts --timeout=120s && \
+           kubectl -n taskflow rollout status deploy/taskflow-web --timeout=120s && \
+           kubectl get pods -n taskflow"
+partitioned roll out complete: 1 new pods have been updated...
+deployment "taskflow-py" successfully rolled out
+deployment "taskflow-ts" successfully rolled out
+deployment "taskflow-web" successfully rolled out
+NAME                            READY   STATUS    RESTARTS   AGE
+taskflow-cellar-0               1/1     Running   0          19h
+taskflow-py-5666d5fd64-bh4b2    1/1     Running   0          8m27s
+taskflow-ts-5fc49b78b7-sv2gr    1/1     Running   0          8m27s
+taskflow-web-5968b889b9-bbdjk   1/1     Running   0          8m27s
+# The street is the test: curl from THIS machine. /workspaces (not /): the
+# web root 404s for non-JS clients (the documented quirk), /workspaces is 200.
+street proof: https://taskflow-k8s.ratnesh-foundry.space/workspaces
+tunnel OK (200) after ~5s
+➜  taskflow git:(dev) ✗  KEY=~/Tech/vault/docs/aws-cloud/foundry-taskflow-app.pem; BOX=ubuntu@ec2-35-172-200-241.compute-1.amazonaws.com; ssh -i "$KEY" -o BatchMode=yes -o ConnectTimeout=15 "$BOX" 'echo "=== TS kitchen logs ==="; kubectl -n taskflow logs deploy/taskflow-ts --tail=15 2>&1; echo; echo "=== PY kitchen logs ==="; kubectl -n taskflow logs deploy/taskflow-py --tail=8 2>&1; echo; echo "=== WEB logs ==="; kubectl -n taskflow logs deploy/taskflow-web --tail=8 2>&1; echo; echo "=== cellar logs ==="; kubectl -n taskflow logs statefulset/taskflow-cellar --tail=5 2>&1' 2>&1 | head -60
+=== TS kitchen logs ===
+Defaulted container "ts" out of: ts, wait-for-cellar (init)
+{"level":30,"time":1797047595652,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6s","res":{"statusCode":200},"responseTime":1.950832000002265,"msg":"request completed"}
+{"level":30,"time":1797047596571,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6t","req":{"method":"GET","url":"/health","host":"127.0.0.1:8000","remoteAddress":"127.0.0.1","remotePort":59808},"msg":"incoming request"}
+{"level":30,"time":1797047596575,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6t","res":{"statusCode":200},"responseTime":2.065647999988869,"msg":"request completed"}
+{"level":30,"time":1797047600649,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6u","req":{"method":"GET","url":"/health","host":"127.0.0.1:8000","remoteAddress":"127.0.0.1","remotePort":40552},"msg":"incoming request"}
+{"level":30,"time":1797047600654,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6u","res":{"statusCode":200},"responseTime":3.4058599999407306,"msg":"request completed"}
+{"level":30,"time":1797047601570,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6v","req":{"method":"GET","url":"/health","host":"127.0.0.1:8000","remoteAddress":"127.0.0.1","remotePort":40572},"msg":"incoming request"}
+{"level":30,"time":1797047601573,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6v","res":{"statusCode":200},"responseTime":2.360112000023946,"msg":"request completed"}
+{"level":30,"time":1797047605648,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6w","req":{"method":"GET","url":"/health","host":"127.0.0.1:8000","remoteAddress":"127.0.0.1","remotePort":40582},"msg":"incoming request"}
+{"level":30,"time":1797047605653,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6w","res":{"statusCode":200},"responseTime":2.95717099995818,"msg":"request completed"}
+{"level":30,"time":1797047606616,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6x","req":{"method":"GET","url":"/health","host":"127.0.0.1:8000","remoteAddress":"127.0.0.1","remotePort":40602},"msg":"incoming request"}
+{"level":30,"time":1797047606627,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6x","res":{"statusCode":200},"responseTime":8.407560999970883,"msg":"request completed"}
+{"level":30,"time":1797047610649,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6y","req":{"method":"GET","url":"/health","host":"127.0.0.1:8000","remoteAddress":"127.0.0.1","remotePort":58180},"msg":"incoming request"}
+{"level":30,"time":1797047610654,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6y","res":{"statusCode":200},"responseTime":3.351213000016287,"msg":"request completed"}
+{"level":30,"time":1797047611572,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6z","req":{"method":"GET","url":"/health","host":"127.0.0.1:8000","remoteAddress":"127.0.0.1","remotePort":58194},"msg":"incoming request"}
+{"level":30,"time":1797047611577,"pid":35,"hostname":"taskflow-ts-5fc49b78b7-sv2gr","reqId":"req-6z","res":{"statusCode":200},"responseTime":2.0018810000037774,"msg":"request completed"}
+
+=== PY kitchen logs ===
+Defaulted container "py" out of: py, wait-for-cellar (init)
+INFO:     127.0.0.1:52674 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41718 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41726 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41742 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:41770 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38534 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38558 - "GET /health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:38562 - "GET /health HTTP/1.1" 200 OK
+
+=== WEB logs ===
+Defaulted container "web" out of: web, wait-for-ts (init)
+> web@0.1.0 start
+> next start
+
+▲ Next.js 16.4.5
+- Local:         http://localhost:3000
+- Network:       http://10.42.0.114:3000
+✓ Ready in 228ms
+✓ Running next.config.ts took 394ms
+
+=== cellar logs ===
+Defaulted container "postgres" out of: postgres, chown-data (init), initdb (init)
+2026-12-11 08:29:26.102 UTC [11] LOG:  checkpoint complete: wrote 35 buffers (0.2%); 0 WAL file(s) added, 0 removed, 0 recycled; write=3.417 s, sync=0.004 s, total=3.436 s; sync files=19, longest=0.003 s, average=0.001 s; distance=132 kB, estimate=341 kB
+2026-12-12 03:44:43.064 UTC [11] LOG:  checkpoint starting: time
+2026-12-12 03:44:46.297 UTC [11] LOG:  checkpoint complete: wrote 33 buffers (0.2%); 0 WAL file(s) added, 0 removed, 0 recycled; write=3.214 s, sync=0.004 s, total=3.234 s; sync files=16, longest=0.003 s, average=0.001 s; distance=149 kB, estimate=322 kB
+2026-12-12 03:49:43.395 UTC [11] LOG:  checkpoint starting: time
+2026-12-12 03:49:44.417 UTC [11] LOG:  checkpoint complete: wrote 11 buffers (0.1%); 0 WAL file(s) added, 0 removed, 0 recycled; write=1.006 s, sync=0.004 s, total=1.023 s; sync files=7, longest=0.003 s, average=0.001 s; distance=3 kB, estimate=290 kB
+➜  taskflow git:(dev) ✗ 
+
+taskflow git:(dev) ✗  kubectl exec -n taskflow taskflow-cellar-0 -- psql -U postgres -d taskflow -c "\d workspaces" 2>&1 | head -40
+Defaulted container "postgres" out of: postgres, chown-data (init), initdb (init)
+                           Table "public.workspaces"
+   Column   |            Type             | Collation | Nullable |   Default    
+------------+-----------------------------+-----------+----------+--------------
+ id         | text                        |           | not null | 
+ name       | text                        |           | not null | 
+ plan_tier  | text                        |           | not null | 'free'::text
+ created_at | timestamp without time zone |           |          | now()
+Indexes:
+    "workspaces_pkey" PRIMARY KEY, btree (id)
+Referenced by:
+    TABLE "payment_plans" CONSTRAINT "payment_plans_workspace_id_workspaces_id_fk" FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    TABLE "projects" CONSTRAINT "projects_workspace_id_workspaces_id_fk" FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    TABLE "workspace_members" CONSTRAINT "workspace_members_workspace_id_workspaces_id_fk" FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+Policies:
+    POLICY "ws_isolation"
+      USING (((app_uid() = '__doorless__'::text) OR is_member_of(id)))
+      WITH CHECK (((app_uid() = '__doorless__'::text) OR is_member_of(id)))
+
+➜  taskflow git:(dev) ✗  kubectl exec -n taskflow taskflow-cellar-0 -- psql -U postgres -d taskflow -c "SELECT w.id, w.name, wm.user_id FROM workspaces w LEFT JOIN workspace_members wm ON wm.workspace_id = w.id ORDER BY w.created_at;" 2>&1 | head -30
+Defaulted container "postgres" out of: postgres, chown-data (init), initdb (init)
+ id | name | user_id 
+----+------+---------
+(0 rows)
